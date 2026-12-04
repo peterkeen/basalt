@@ -278,9 +278,14 @@ class Job:
         n = self.w.add_size(name, size) if size is not None and self.dry else self.w.add_chunks(name, chunks)
         self._report(name, n, time.time() - t)
 
-    def hc8(self):
+    def hc8(self, dense_index: bytes | None = None, mtp_index: bytes | None = None):
         """The `hc8` section, from the `dense` and `mtp/dense` sections already written."""
         t = time.time()
+        if self.dry:
+            n = H.section_size(dense_index or b"", mtp_index)
+            self.w.add_size("hc8", n)
+            self._report("hc8", n, time.time() - t)
+            return
         self.w.f.flush()
         at = {e[0]: (e[1], e[2]) for e in self.w.entries}
         with open(self.w.path, "rb") as f:
@@ -348,7 +353,8 @@ def convert(a) -> None:
         if not p.is_file():
             die(f"missing input: {p}")
     if a.draft_vocab and not a.mtp_source:
-        die("--draft-vocab needs --mtp-source")
+        # draft_vocab also works when the GGUF carries its own nextn_predict_layers MTP block; checked below
+        pass
     if a.mtp_dense and not a.mtp_source:
         die("--mtp-dense needs --mtp-source")
 
@@ -356,15 +362,22 @@ def convert(a) -> None:
     try:
         print("reading the source GGUFs ...", flush=True)
         model = S.SourceModel(paths, frozenset(arch.own_sections) if base is not None else frozenset())
-        kv, tensors = source_tensors(model, arch.own_sections)
+        raw_kv = {k: json_safe(v) for g in model.files for k, v in g.metadata.items()}
+        arch.split_source(model, raw_kv)
+        gguf_mtp = arch.extract_source_mtp(
+            model, raw_kv, compat_bf16=a.compat_bf16, keep_mtp=(base is None and not a.mtp_source))
+        _, tensors = source_tensors(model, arch.own_sections)
+        kv = raw_kv
         own = {n: model.where[n][1] for n in arch.own_sections if n in model.where}
         if not arch.side_sections:
             arch.check(kv, own)
         for k, v in arch.sampling_kv.items():
             kv.setdefault(k, v)
         dense = S.Dense(model, a.compat_bf16, arch)
-        experts = S.Experts(model)
-        mtp = S.Mtp(a.mtp_source, a.mtp_dense) if a.mtp_source else None
+        experts = S.Experts(model) if any(n.endswith("_exps.weight") for n in model.where) else None
+        mtp = S.Mtp(a.mtp_source, a.mtp_dense) if a.mtp_source else gguf_mtp
+        if a.draft_vocab and mtp is None:
+            die("--draft-vocab needs --mtp-source (or a GGUF carrying nextn_predict_layers)")
         n_vocab = len(kv.get("tokenizer.ggml.tokens") or []) or None
         draft_vocab = S.draft_vocab_bytes(a.draft_vocab, n_vocab) if a.draft_vocab else None
         if base is not None:
@@ -400,8 +413,9 @@ def convert(a) -> None:
                 job.file(f"tokenizer/{p.name}", p)
             job.chunks("dense", dense.chunks())
             job.bytes("dense.index", dense.index_text())
-            job.chunks("experts", experts.chunks(), experts.total)
-            job.bytes("experts.layout", experts.layout_text())
+            if experts is not None:
+                job.chunks("experts", experts.chunks(), experts.total)
+                job.bytes("experts.layout", experts.layout_text())
             t = time.time()
             offs = w.add_parts("gguf", [(src, off, size) for _, src, off, size, _ in tensors], TENSOR_ALIGN)
             job._report("gguf", w.entries[-1][2], time.time() - t)
@@ -446,11 +460,11 @@ def convert(a) -> None:
             if mtp is not None:
                 job.chunks("mtp/dense", mtp.dense_chunks())
                 job.bytes("mtp/dense.index", mtp.dense_index())
-                job.chunks("mtp/experts", mtp.expert_chunks())
+                job.chunks("mtp/experts", mtp.expert_chunks(), getattr(mtp, "expert_total", None))
                 if draft_vocab is not None:
                     job.bytes("mtp/draft_vocab", draft_vocab)
             if arch.side_sections:
-                job.hc8()
+                job.hc8(dense.index_text(), mtp.dense_index() if mtp is not None else None)
             written = {e[0] for e in w.entries}
             if vision and base is None:
                 job.file("vision/mmproj", mmproj)
@@ -474,12 +488,14 @@ def convert(a) -> None:
                 "tensors": {**{n: {"type": t.type_name, "type_id": t.type_id, "shape": [int(d) for d in t.shape],
                                    "bytes": nb, "offset": tensor_offsets[n]}
                                for n, _, _, nb, t in tensors}, **own_entries},
-                "conversions": {"compat_bf16": a.compat_bf16, "tensors": dense.records},
+                "conversions": {"compat_bf16": a.compat_bf16, "tensors": dense.records + getattr(mtp, "records", [])},
                 "license": arch.license(kv),
-                "mtp": base_meta.get("mtp") if base is not None else None if mtp is None else {"source_sha256": mtp.source_sha256(),
-                                                  "expert_format": "q2_0", "draft_vocab": draft_vocab is not None,
-                                                  "dense": ({"tuning": "self_distilled", "sha256": mtp.tuned_sha256}
-                                                            if mtp.tuned else {"tuning": None})},
+                "mtp": base_meta.get("mtp") if base is not None else None if mtp is None else (
+                    mtp.meta_record(draft_vocab is not None) if hasattr(mtp, "meta_record") else {
+                        "source_sha256": mtp.source_sha256(),
+                        "expert_format": "q2_0", "draft_vocab": draft_vocab is not None,
+                        "dense": ({"tuning": "self_distilled", "sha256": mtp.tuned_sha256}
+                                  if mtp.tuned else {"tuning": None})}),
                 "vision": base_meta.get("vision") if base is not None else None if not vision else {"mmproj": "vision/mmproj", "mmproj_bytes": mmproj.stat().st_size,
                                                     "extra": [v[0] for v in vision_extra]},
                 **arch.meta_extra(kv, {n: t for n, _, _, _, t in tensors}, own),
@@ -832,7 +848,8 @@ def main():
         ap.error(f"missing input: {a.gguf[0]}")
     arch = A.for_architecture(source_architecture(Path(a.gguf[0])))
     if arch.side_sections:
-        a.name = a.name or arch.default_name(a.gguf[0], {}, bool(a.sections_from))
+        from gguf_reader import GGUFFile
+        a.name = a.name or arch.default_name(a.gguf[0], GGUFFile(Path(a.gguf[0])).metadata, bool(a.sections_from))
         if not a.no_vision and not a.mmproj and not a.sections_from:
             ap.error("--mmproj is required unless --no-vision")
         warn_unofficial()

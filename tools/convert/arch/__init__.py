@@ -34,6 +34,15 @@ class Arch:
         """A quantized tensor the engine reads from the source bytes as they are."""
         return self.form_of(name) is None
 
+    def split_source(self, model, kv: dict) -> None:
+        """Rewrites the source model's tensor table before anything reads it (a weight a converter stored merged is two tensors
+        of the pack)."""
+
+    def extract_source_mtp(self, model, kv: dict, compat_bf16: bool = False, keep_mtp: bool = True):
+        """Strips embedded MTP layers (`nextn_predict_layers`) from `model` and `kv`, returning an `Mtp`-compatible builder
+        when `keep_mtp` is true and one is present."""
+        return None
+
     def license(self, kv: dict) -> dict:
         raise NotImplementedError
 

@@ -133,3 +133,23 @@ def section(read, dense_index: bytes, mtp_index: bytes | None) -> bytes:
         w = _bf16(read("mtp/dense", off, nb), 4, r, c, f[0])
         copies.append(("mtp." + f[0], r, c, quantize(w)))
     return table(copies)
+
+
+def section_size(dense_index: bytes, mtp_index: bytes | None) -> int:
+    """Exact byte length of `section(...)`, from the index files alone (for `--dry-run`)."""
+    shapes: list[tuple[int, int]] = []
+    rows = _dense_rows(dense_index.decode("utf-8"))
+    for name in _main_names(rows):
+        f = rows[name]
+        shapes.append((int(f[8]), int(f[7])))
+    for line in (mtp_index or b"").decode("utf-8").splitlines():
+        f = line.split()
+        if len(f) == 6 and f[1] == "bf16" and MTP_HC.match(f[0]) and int(f[2]) * int(f[3]) * 2 == int(f[5]):
+            shapes.append((int(f[2]), int(f[3])))
+    at = (HEADER.size + len(shapes) * ENTRY.size + DATA_ALIGN - 1) // DATA_ALIGN * DATA_ALIGN
+    end = at
+    for r, c in shapes:
+        nb = r * c + r * srow_of(c) * 2
+        end = at + nb
+        at = (end + DATA_ALIGN - 1) // DATA_ALIGN * DATA_ALIGN
+    return end

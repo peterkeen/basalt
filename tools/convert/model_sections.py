@@ -179,16 +179,19 @@ def convert_tensor(name: str, type_name: str, raw: np.ndarray, compat_bf16: bool
                    max_abs_err=float(np.max(np.abs(got.astype(np.float64) - values))) if values.size else 0.0)
         return "4", data, len(data), rec
     if form == "F16":
-        if type_name != "F32" and not compat_bf16:
+        if type_name not in ("F32", "BF16") and not compat_bf16:
             return f"{name} is {type_name}, but the engine reads F16; use --compat-bf16 (rounds to nearest-even)"
         h = f16_values(values, name)
         err = float(np.max(np.abs(h.astype(np.float64) - values))) if values.size else 0.0
         rec.update(exact=bool(np.array_equal(h.astype(np.float32), values)), max_abs_err=err)
+        if type_name == "BF16" and not compat_bf16 and not rec["exact"]:
+            return f"{name} is BF16 with values F16 cannot hold exactly; use --compat-bf16 (rounds to nearest-even)"
         if type_name == "F32":
             # stored as F32 (index kind 3); the loader narrows to F16
             rec.update(method="f32->f16 by the loader (index kind 3, round-to-nearest-even)")
             return "3", raw.tobytes(), raw.nbytes // 2, rec
-        rec.update(method="%s->f16 round-to-nearest-even (--compat-bf16)" % type_name.lower())
+        rec.update(method=("%s->f16, every value exact (a BF16 conv weight)" if rec["exact"] and not compat_bf16
+                           else "%s->f16 round-to-nearest-even (--compat-bf16)") % type_name.lower())
         data = h.astype("<f2").tobytes()
         return "5", data, len(data), rec
     # form == "F32"
@@ -218,8 +221,11 @@ class Dense:
             if len(t.shape) > 2:
                 raise ConvertError(f"tensor {name} has {len(t.shape)} dimensions; the index holds two")
             form = arch.form_of(name)
-            # quantized tensors are served from the source unless the pool needs them dequantized (--compat-bf16)
-            native = t.type_name not in FLOAT and arch.native(name, t.type_name)
+            # quantized tensors (and 2-D BF16 projections with whole 32-value rows) are served directly from `gguf`
+            # without duplicating or quantizing them during pack
+            bf16_proj = (t.type_name == "BF16" and form is None and len(t.shape) == 2 and
+                         int(t.shape[0]) >= 32 and int(t.shape[0]) % 32 == 0)
+            native = (t.type_name not in FLOAT and arch.native(name, t.type_name)) or bf16_proj
             if t.type_name not in FLOAT and not native and not compat_bf16:
                 problems.append(f"{name} is {t.type_name}, but the engine requires {form}; use --compat-bf16")
             self.todo.append((name, t, p, native))
@@ -389,15 +395,17 @@ def _bf16_to_f32(u16: np.ndarray) -> np.ndarray:
 
 
 def mtp_blob(gu: np.ndarray, dn: np.ndarray) -> bytes:
-    """One expert in the engine's blob layout: gu is its (1280, 40, 18) Q2_0 rows (gate 0..639, up 640..1279), dn its
-        (2560, 10, 18). Gate/up rows interleave (2r = gate r, 2r+1 = up r), then the down rows; codes of all rows in one
+    """One expert in the engine's blob layout: gu is its (2*ff, h/64, 18) Q2_0 rows (gate 0..ff-1, up ff..2*ff-1), dn its
+        (h, ff/64, 18). Gate/up rows interleave (2r = gate r, 2r+1 = up r), then the down rows; codes of all rows in one
         plane, fp16 scales in another."""
+    ff = gu.shape[0] // 2
+    h = dn.shape[0]
     inter = np.empty_like(gu)
-    inter[0::2] = gu[:MTP_FF]
-    inter[1::2] = gu[MTP_FF:]
+    inter[0::2] = gu[:ff]
+    inter[1::2] = gu[ff:]
     out = b"".join([inter[:, :, 2:].tobytes(), dn[:, :, 2:].tobytes(), inter[:, :, :2].tobytes(),
                     dn[:, :, :2].tobytes()])
-    assert len(out) == 3 * (MTP_H * MTP_FF * 18 // 64), len(out)
+    assert len(out) == 3 * (h * ff * 18 // 64), len(out)
     return out
 
 
@@ -480,16 +488,189 @@ class Mtp:
         return ("\n".join(self.dense_lines) + "\n").encode("utf-8")
 
     def expert_chunks(self):
-        """512 blobs, one per expert; each expert is quantized to Q2_0 on its own, so the memory stays small."""
+        """ne blobs, one per expert; each expert is quantized to Q2_0 on its own, so the memory stays small."""
         gu_t, dn_t = (self.manifest[n] for n in MTP_EXPERTS)
-        if gu_t["shape"] != [MTP_NE, 2 * MTP_FF, MTP_H] or dn_t["shape"] != [MTP_NE, MTP_H, MTP_FF]:
+        if len(gu_t["shape"]) != 3 or len(dn_t["shape"]) != 3:
+            raise ConvertError(f"unexpected drafter expert shapes {gu_t['shape']} {dn_t['shape']}")
+        ne, gu_rows, h = gu_t["shape"]
+        ff = dn_t["shape"][2]
+        if gu_rows != 2 * ff or dn_t["shape"] != [ne, h, ff] or h % 64 or ff % 64:
             raise ConvertError(f"unexpected drafter expert shapes {gu_t['shape']} {dn_t['shape']}")
         gu = np.memmap(self.src / gu_t["file"], dtype="<u2", mode="r", shape=tuple(gu_t["shape"]))
         dn = np.memmap(self.src / dn_t["file"], dtype="<u2", mode="r", shape=tuple(dn_t["shape"]))
-        for e in range(MTP_NE):
-            g = q2_0(_bf16_to_f32(np.asarray(gu[e]))).reshape(2 * MTP_FF, MTP_H // 64, 18)
-            d = q2_0(_bf16_to_f32(np.asarray(dn[e]))).reshape(MTP_H, MTP_FF // 64, 18)
+        for e in range(ne):
+            g = q2_0(_bf16_to_f32(np.asarray(gu[e]))).reshape(2 * ff, h // 64, 18)
+            d = q2_0(_bf16_to_f32(np.asarray(dn[e]))).reshape(h, ff // 64, 18)
             yield mtp_blob(g, d)
+
+
+GGUF_MTP_NORMS = {
+    "nextn.enorm.weight": "pre_fc_norm_embedding.weight",
+    "nextn.hnorm.weight": "pre_fc_norm_hidden.weight",
+    "hc_attn_norm.weight": "attn_hyper_connection.hc_norm.weight",
+    "hc_ffn_norm.weight": "mlp_hyper_connection.hc_norm.weight",
+    "nextn.hc_head_norm.weight": "hyper_connection_mixer.hc_norm.weight",
+    "attn_q_norm.weight": "self_attn.q_norm.weight",
+    "attn_k_norm.weight": "self_attn.k_norm.weight",
+    "indexer.q_norm.weight": "self_attn.indexer.q_layernorm.weight",
+    "indexer.k_norm.weight": "self_attn.indexer.k_layernorm.weight",
+}
+GGUF_MTP_BF16 = {
+    "hc_attn_down.weight": "attn_hyper_connection.input_mix_weight_down.weight",
+    "hc_attn_up.weight": "attn_hyper_connection.input_mix_weight_up.weight",
+    "hc_attn_inject.weight": "attn_hyper_connection.block_inject_weight.weight",
+    "hc_ffn_down.weight": "mlp_hyper_connection.input_mix_weight_down.weight",
+    "hc_ffn_up.weight": "mlp_hyper_connection.input_mix_weight_up.weight",
+    "hc_ffn_inject.weight": "mlp_hyper_connection.block_inject_weight.weight",
+    "nextn.hc_head_down.weight": "hyper_connection_mixer.input_mix_weight_down.weight",
+    "nextn.hc_head_up.weight": "hyper_connection_mixer.input_mix_weight_up.weight",
+    "ffn_gate_inp.weight": "mlp.gate.weight",
+    "ffn_gate_inp_shexp.weight": "mlp.shared_expert_gate.weight",
+}
+GGUF_MTP_PROJS = {
+    "attn_q.weight": "self_attn.q_proj.weight",
+    "attn_k.weight": "self_attn.k_proj.weight",
+    "attn_v.weight": "self_attn.v_proj.weight",
+    "attn_output.weight": "self_attn.o_proj.weight",
+    "ffn_gate_shexp.weight": "mlp.shared_expert.gate_proj.weight",
+    "ffn_up_shexp.weight": "mlp.shared_expert.up_proj.weight",
+    "ffn_down_shexp.weight": "mlp.shared_expert.down_proj.weight",
+}
+
+
+class GgufMtp:
+    """An embedded GGUF MTP block (`blk.<layer>.*`), written into `mtp/dense`, `mtp/dense.index` and `mtp/experts` without
+    quantizing any weight during pack."""
+
+    tuned = None
+    tuned_sha256 = None
+
+    def __init__(self, model: SourceModel, layer: int, entries: dict[str, tuple], compat_bf16: bool = False):
+        self.model = model
+        self.layer = layer
+        self.entries = entries
+        self.compat_bf16 = compat_bf16
+        self.records: list[dict] = []
+        self.dense_lines: list[str] = []
+        self.dense_bytes = 0
+
+        need = set(GGUF_MTP_NORMS) | set(GGUF_MTP_BF16) | set(GGUF_MTP_PROJS) | {
+            "nextn.eh_proj.weight", "indexer.q_proj.weight", "indexer.k_proj.weight",
+            "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight",
+        }
+        missing = sorted(need - set(entries))
+        if missing:
+            raise ConvertError(f"blk.{layer} MTP is missing: " + ", ".join(missing))
+
+        exps = [entries[f"ffn_{r}_exps.weight"][1] for r in ROLES]
+        self.n_expert = int(exps[0].shape[2])
+        if any(len(t.shape) != 3 or int(t.shape[2]) != self.n_expert or t.expected_bytes() is None for t in exps):
+            raise ConvertError(f"blk.{layer}: unexpected MTP expert tensor geometry")
+        self.gu_type = exps[0].type_id
+        self.up_type = exps[1].type_id
+        self.d_type = exps[2].type_id
+        self.expert_format = exps[0].type_name.lower() if self.gu_type == self.up_type == self.d_type else \
+            f"{exps[0].type_name.lower()}+{exps[1].type_name.lower()}/{exps[2].type_name.lower()}"
+        self.expert_blob = sum(t.expected_bytes() // self.n_expert for t in exps)
+        self.expert_total = self.expert_blob * self.n_expert
+
+    def _raw(self, suffix: str) -> tuple:
+        g, t, p = self.entries[suffix]
+        if p not in self.model._maps:
+            self.model._maps[p] = np.memmap(p, dtype=np.uint8, mode="r")
+        a = g.data_start + t.offset
+        return g, t, p, self.model._maps[p][a:a + t.expected_bytes()]
+
+    def _proj_entry(self, raw: np.ndarray, type_name: str, cols: int, rows: int, label: str) -> tuple[str, bytes, int, int]:
+        if type_name == "BF16":
+            return "bf16", raw.tobytes(), rows, cols
+        if type_name == "Q8_0":
+            return "q8_0", raw.tobytes(), rows, cols
+        raise ConvertError(f"blk.{self.layer}.{label} is {type_name}; MTP projections support BF16 or Q8_0 without pack quantization")
+
+    def dense_chunks(self):
+        built: dict[str, tuple[str, bytes, int, int]] = {}
+        for suf, short in GGUF_MTP_NORMS.items():
+            _, t, _, raw = self._raw(suf)
+            vals = _dequantize(raw, t.type_name).astype(np.float32)
+            built[short] = ("f32", vals.tobytes(), 1, int(vals.size))
+
+        for suf, short in GGUF_MTP_BF16.items():
+            _, t, p, raw = self._raw(suf)
+            full_name = f"blk.{self.layer}.{suf}"
+            got = convert_tensor(full_name, t.type_name, raw, self.compat_bf16, QWEN)
+            if isinstance(got, str):
+                raise ConvertError(got)
+            _, data, _, rec = got
+            if rec is not None:
+                self.records.append({"name": full_name, "shard": p.name, **rec,
+                                     "source_sha256": hashlib.sha256(raw.tobytes()).hexdigest()})
+            cols = int(t.shape[0])
+            rows = 1 if len(t.shape) == 1 else int(t.shape[1])
+            built[short] = ("bf16", data, rows, cols)
+
+        # eh_proj: [2*h, h] -> fc_embedding [h, h] (first h cols) and fc_hidden [h, h] (second h cols), sliced without requantizing
+        _, eh_t, _, eh_raw = self._raw("nextn.eh_proj.weight")
+        cols2, h = int(eh_t.shape[0]), int(eh_t.shape[1])
+        if cols2 != 2 * h:
+            raise ConvertError(f"blk.{self.layer}.nextn.eh_proj.weight: expected [2*h, h], got {eh_t.shape}")
+        if eh_t.type_name == "BF16":
+            eh2d = eh_raw.reshape(h, cols2 * 2)
+            half = h * 2
+            built["fc_embedding.weight"] = ("bf16", np.ascontiguousarray(eh2d[:, :half]).tobytes(), h, h)
+            built["fc_hidden.weight"] = ("bf16", np.ascontiguousarray(eh2d[:, half:]).tobytes(), h, h)
+        elif eh_t.type_name == "Q8_0" and h % 32 == 0:
+            half = (h // 32) * 34
+            eh2d = eh_raw.reshape(h, 2 * half)
+            built["fc_embedding.weight"] = ("q8_0", np.ascontiguousarray(eh2d[:, :half]).tobytes(), h, h)
+            built["fc_hidden.weight"] = ("q8_0", np.ascontiguousarray(eh2d[:, half:]).tobytes(), h, h)
+        else:
+            raise ConvertError(f"blk.{self.layer}.nextn.eh_proj.weight is {eh_t.type_name}; expected BF16 or Q8_0")
+
+        for suf, short in GGUF_MTP_PROJS.items():
+            _, t, _, raw = self._raw(suf)
+            built[short] = self._proj_entry(raw, t.type_name, int(t.shape[0]), int(t.shape[1]), suf)
+
+        _, iq_t, _, iq_raw = self._raw("indexer.q_proj.weight")
+        _, ik_t, _, ik_raw = self._raw("indexer.k_proj.weight")
+        if iq_t.type_name != ik_t.type_name or int(iq_t.shape[0]) != int(ik_t.shape[0]):
+            raise ConvertError(f"blk.{self.layer}.indexer q_proj ({iq_t.type_name}) and k_proj ({ik_t.type_name}) disagree")
+        cat_raw = np.concatenate([iq_raw, ik_raw])
+        built["self_attn.indexer.index_qk_proj.weight"] = self._proj_entry(
+            cat_raw, iq_t.type_name, int(iq_t.shape[0]), int(iq_t.shape[1]) + int(ik_t.shape[1]), "indexer.index_qk_proj.weight")
+
+        off = 0
+        self.dense_lines.clear()
+        for short in sorted(built):
+            kind, raw_b, rows, cols = built[short]
+            pad = (-off) % 256
+            if pad:
+                yield b"\0" * pad
+                off += pad
+            yield raw_b
+            self.dense_lines.append(f"{short} {kind} {rows} {cols} {off} {len(raw_b)}")
+            off += len(raw_b)
+        self.dense_bytes = off
+
+    def dense_index(self) -> bytes:
+        return ("\n".join(self.dense_lines) + "\n").encode("utf-8")
+
+    def expert_chunks(self, group: int = 32):
+        arrays = [self._raw(f"ffn_{r}_exps.weight")[3].reshape(self.n_expert, -1) for r in ROLES]
+        for s in range(0, self.n_expert, group):
+            yield np.concatenate([a[s:s + group] for a in arrays], axis=1).tobytes()
+
+    def meta_record(self, has_draft_vocab: bool) -> dict:
+        return {
+            "from": f"gguf blk.{self.layer}",
+            "expert_format": self.expert_format,
+            "expert_gu_type": self.gu_type,
+            "expert_up_type": self.up_type,
+            "expert_d_type": self.d_type,
+            "expert_blob_bytes": self.expert_blob,
+            "draft_vocab": has_draft_vocab,
+            "dense": {"tuning": None},
+        }
 
 
 def draft_vocab_bytes(path, n_vocab: int | None = None) -> bytes:

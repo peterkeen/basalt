@@ -286,13 +286,15 @@ def main():
     ap.add_argument("cmd", choices=["inventory", "fetch", "verify"])
     ap.add_argument("--out", required=True)
     ap.add_argument("--only")
+    ap.add_argument("--repo", help="Hugging Face repo id (default: Qwen/Qwen3.8-Flash-Next, e.g. Qwen/Qwen4-35B-A3B)")
     ap.add_argument("--revision", help="read this revision of the checkpoint instead of the pinned one (e.g. main); "
                                        "its tensors are not hash-checked")
     a = ap.parse_args()
-    if a.revision:
+    if a.repo or a.revision:
         global REVISION, REPO
-        REVISION = a.revision
-        REPO = REPO.replace("/resolve/%s/" % PINNED_REVISION, "/resolve/%s/" % a.revision)
+        repo_id = a.repo or "Qwen/Qwen3.8-Flash-Next"
+        REVISION = a.revision or ("main" if a.repo and a.repo != "Qwen/Qwen3.8-Flash-Next" else PINNED_REVISION)
+        REPO = f"{HF_ENDPOINT}/{repo_id}/resolve/{REVISION}/"
     if a.cmd == "verify":                           # offline
         bad = verify(a.out)
         for name in bad:
