@@ -32,6 +32,18 @@ const std::unordered_map<uint32_t, uint8_t>& char_to_byte() {
     return table;
 }
 
+// True when a control token's literal text appears in the active tool-call form (so the grammar trie and lazy trigger
+// can match it by bytes). Single-character tokens are excluded so punctuation cannot collide.
+bool in_tool_form(const ToolForm& tf, const std::string& key) {
+    if (key.size() < 2) return false;
+    for (const std::string* s : {&tf.call_open, &tf.call_close, &tf.fn_open, &tf.fn_mid, &tf.fn_close,
+                                 &tf.param_open, &tf.param_mid_text, &tf.param_mid_value, &tf.param_close,
+                                 &tf.text_end, &tf.trigger}) {
+        if (!s->empty() && s->find(key) != std::string::npos) return true;
+    }
+    return false;
+}
+
 }  // namespace
 
 bool vocab_from_pack(std::string_view vocab_json, std::string_view types_json, size_t n_vocab,
@@ -50,8 +62,13 @@ bool vocab_from_pack(std::string_view vocab_json, std::string_view types_json, s
             } while (sc.eat(','));
         }
     }
+    std::vector<uint8_t> is_end_id(n_vocab, 0);
+    for (int32_t e : end_ids) {
+        if (e >= 0 && (size_t) e < n_vocab) is_end_id[(size_t) e] = 1;
+    }
     std::vector<std::string> bytes(n_vocab);
     out.think_open = out.think_close = -1;
+    const ToolForm& tform = tool_form();
     const auto& to_byte = char_to_byte();
     Scan sc{vocab_json};
     if (!sc.eat('{')) { err = "vocab.json: not an object"; return false; }
@@ -63,11 +80,19 @@ bool vocab_from_pack(std::string_view vocab_json, std::string_view types_json, s
             if (id < 0 || (size_t) id >= n_vocab) continue;
             const int ty = types[(size_t) id];
             std::string& b = bytes[(size_t) id];
-            if (ty == 3 || ty == 5 || ty == 6) continue;   // control, unused and byte entries never appear as text
-            if (ty == 4) {
-                b = key;   // an added token keeps its literal text
+            if (ty == 3 || ty == 4) {   // thinking markers may be control or user-defined added tokens
                 if (key == "<think>") out.think_open = (int32_t) id;
                 else if (key == "</think>") out.think_close = (int32_t) id;
+            }
+            if (ty == 5 || ty == 6) continue;   // unused and byte entries never appear as text
+            if (ty == 3) {
+                // Control tokens referenced by the active tool form keep their literal text so tool grammars and
+                // triggers can match them; turn-ending control tokens stay non-text.
+                if (!is_end_id[(size_t) id] && in_tool_form(tform, key)) b = key;
+                continue;
+            }
+            if (ty == 4) {
+                b = key;   // an added token keeps its literal text
                 continue;
             }
             for (size_t i = 0; i < key.size();) {
@@ -84,6 +109,7 @@ bool vocab_from_pack(std::string_view vocab_json, std::string_view types_json, s
 }
 
 bool Guard::begin(const std::string& grammar_json, const int64_t* prompt, size_t n_prompt, std::string& err) {
+    err.clear();
     on_ = false;
     windows_ = misses_ = ns_ = 0;
     RequestGrammar rg = grammar_from_request(grammar_json, err);
@@ -94,8 +120,8 @@ bool Guard::begin(const std::string& grammar_json, const int64_t* prompt, size_t
     thinking_ = false;
     for (size_t i = n_prompt, seen = 0; i-- > 0 && seen < 16; ++seen) {
         const int64_t t = prompt[i];
-        if (t == pv_.think_close) break;
-        if (t == pv_.think_open) { thinking_ = true; break; }
+        if (pv_.think_close >= 0 && t == pv_.think_close) break;
+        if (pv_.think_open >= 0 && t == pv_.think_open) { thinking_ = true; break; }
     }
     on_ = true;
     return true;

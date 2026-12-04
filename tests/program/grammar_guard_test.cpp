@@ -134,6 +134,31 @@ int main() {
         Guard g(pv);
         CHECK(!g.begin("{", nullptr, 0, err));
     }
+    {   // Qwen4-style type-3 control tokens: <think>, </think>, <tool_call>, </tool_call> work while chat control tokens stay non-text
+        const char* cv =
+            "{\"{\": 0, \"}\": 1, \"\\\"a\\\"\": 2, \":\": 3, \"1\": 4, \"true\": 5, \"<think>\": 6, \"</think>\": 7, "
+            "\"<|im_end|>\": 8, \"<|im_start|>\": 9, \"\xC4\x8A\": 10, \"<tool_call>\": 11, \"</tool_call>\": 12, "
+            "\"<function=f>\": 13, \"<parameter=flag>\": 14, \"</parameter>\": 15, \"</function>\": 16, \"hello\": 17}";
+        const char* ct = "[1, 1, 1, 1, 1, 1, 3, 3, 3, 3, 1, 3, 3, 1, 1, 1, 1, 1]";
+        PackVocab cpv;
+        CHECK(vocab_from_pack(cv, ct, 18, {8}, cpv, err));
+        CHECK(cpv.think_open == 6 && cpv.think_close == 7);
+        CHECK(cpv.vocab->bytes(6).empty() && cpv.vocab->bytes(7).empty());
+        CHECK(cpv.vocab->bytes(8).empty() && cpv.vocab->bytes(9).empty());
+        CHECK(cpv.vocab->bytes(11) == "<tool_call>" && cpv.vocab->bytes(12) == "</tool_call>");
+
+        Guard g(cpv);
+        const int64_t prompt[] = {9, 6};   // ends in open <think>
+        CHECK(g.begin(kTools, prompt, 2, err) && g.on());
+        const int32_t seq[] = {17, 7, 11, 10, 13, 10, 14, 10, 5, 10, 15, 10, 16, 10, 12, 8};
+        CHECK(g.scan(seq, 16) == -1);
+
+        Guard h(cpv);
+        const int64_t closed[] = {9, 6, 7};   // ends in <think></think>
+        CHECK(h.begin(kTools, closed, 3, err) && h.on());
+        const int32_t bad_after_open[] = {11, 17};   // <tool_call> triggers grammar, "hello" is refused
+        CHECK(h.scan(bad_after_open, 2) == 1);
+    }
     if (g_fail == 0) std::printf("grammar_guard_test: ok\n");
     return g_fail == 0 ? 0 : 1;
 }
