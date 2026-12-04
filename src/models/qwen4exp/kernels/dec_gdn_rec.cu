@@ -136,7 +136,7 @@ __device__ __forceinline__ void norm_q8(const DecRecArgs& a, int t, int head, in
                                         float ss, float gam, float z) {
     const int value_dim = S * nvl, col = rank * 32 + lane;
     const float scale = rsqrtf(ss / (float) S + a.eps);
-    const float yv = oc * scale * gam * (1.0f / (1.0f + __expf(-z)));
+    const float yv = oc * scale * gam * ((a.gate_act == GdnGate::Silu ? z : 1.0f) / (1.0f + __expf(-z)));
     if (a.y) a.y[(size_t) t * value_dim + head * S + col] = yv;
     float amax = fabsf(yv), sum = yv;
 #pragma unroll

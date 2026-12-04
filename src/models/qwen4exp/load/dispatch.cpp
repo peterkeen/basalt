@@ -120,7 +120,7 @@ int dispatch(Context& context) {
         if (o.batch > 1) levers += ", fewer --parallel slots";
         basalt::program::warn_spill(tier_spill, levers);
     };
-    if (!o.serve) report_expert_tiers();
+    if (!o.serve && !g.dense()) report_expert_tiers();
     if (o.serve) {
         basalt::models::qwen4exp::serve::Context context{
             .o = o,

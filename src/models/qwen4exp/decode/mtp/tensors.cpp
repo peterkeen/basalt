@@ -2,6 +2,16 @@
 
 namespace basalt::core {
 
+namespace mtp_detail {
+uint64_t mtp_expert_blob_bytes(const MtpFiles& files, int64_t n_embd, int64_t n_ff) {
+    if (files.expert_gu_type == 42 && files.expert_up_type == 42 && files.expert_d_type == 42)
+        return basalt::kernels::cpu::q2_blob_bytes(n_embd, n_ff);
+    return (uint64_t) basalt::kernels::iq_row_bytes(files.expert_gu_type, n_embd) * (uint64_t) n_ff +
+           (uint64_t) basalt::kernels::iq_row_bytes(files.expert_up_type, n_embd) * (uint64_t) n_ff +
+           (uint64_t) basalt::kernels::iq_row_bytes(files.expert_d_type, n_ff) * (uint64_t) n_embd;
+}
+}  // namespace mtp_detail
+
 using namespace mtp_detail;
 
 const float* MtpDrafter::f32(const char* name) const {
@@ -51,8 +61,15 @@ bool MtpDrafter::plan_bytes(const MtpFiles& files, const ModelGeometry& g, uint6
         }
         dense = kept;
     }
-    out = dense + (uint64_t) g.n_expert * basalt::kernels::cpu::BLOB;
+    out = dense + (uint64_t) g.n_expert * mtp_expert_blob_bytes(files, g.n_embd, g.n_ff);
     return true;
+}
+
+ModelGeometry MtpDrafter::draft_geometry(const MtpFiles& files, const ModelGeometry& g) {
+    ModelGeometry d = g;
+    const uint64_t blob = mtp_expert_blob_bytes(files, g.n_embd, g.n_ff);
+    if (blob > 0 && files.experts.size() >= blob) d.n_expert = (int64_t) (files.experts.size() / blob);
+    return d;
 }
 
 }

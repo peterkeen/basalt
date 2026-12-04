@@ -7,6 +7,7 @@
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
+#include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/kernels/q5k_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q6k_head.hpp"
@@ -66,6 +67,10 @@ bool Verifier::WindowRecorder::head() {
         }
         if (v_.head_ != nullptr && v_.head_->loaded()) {
             try {
+                if (v_.head_->type() == 30 && v_.hs_rows_ == 0) {
+                    bf16_gemv_fp32_mmvf_cols(v_.head_mixed_, static_cast<const uint16_t*>(v_.head_->weights()),
+                                             v_.head_logits_, N, v_.n_vocab_, T, cs);
+                } else {
                 native_quantize_q8_1(v_.head_mixed_, v_.xq_, (int) N, T, cs);
                 // rows [0, n) of `w` into y (T rows of n); the same kernel and bits as the whole head
                 auto head_rows = [&](const void* w, float* y, int n, cudaStream_t s) {
@@ -129,6 +134,7 @@ bool Verifier::WindowRecorder::head() {
                     q80p_mmvq(v_.head_->weights(), v_.xq_, v_.head_logits_, (int) N, (int) v_.n_vocab_, T, cs);
                 else
                     native_mmvq(v_.head_->type(), v_.head_->weights(), v_.xq_, v_.head_logits_, (int) N, (int) v_.n_vocab_, T, cs);
+                }
             } catch (const std::exception& e) {
                 err = std::string("verify head: ") + e.what();
                 return false;

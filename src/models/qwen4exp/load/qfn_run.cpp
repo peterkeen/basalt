@@ -5,6 +5,7 @@
 #include "context.hpp"
 #include "../../../program/generate/run.hpp"
 #include "models/qwen4exp/adapter.hpp"
+#include "models/qwen4exp/meta.hpp"
 
 namespace basalt::models::qwen4exp {
 
@@ -15,6 +16,8 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     std::string& ppl_out = o.ppl_out;
     basalt::core::ModelSources srcs;
     basalt::core::ModelFile model_file;
+    basalt::core::ModelGeometry gm;
+    bool dense_pack = false;   // no routed experts: none of the expert tiers, cache, pool or peers exist
     {
         std::string merr;
         if (!model_file.open(o.model, merr) || !model_file.load_meta(merr) || !model_file.register_gguf_view(merr)) {
@@ -23,14 +26,38 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         basalt::core::model_sources(model_file, srcs);
         // the source tensors (embedding, PLE table, native projections, head) are served through the GGUF view of the file
         o.native_shards = {o.model};
-        if (srcs.dense.empty() || srcs.dense_index.empty() || srcs.experts.empty() || srcs.experts_layout.empty() ||
-            srcs.hc8.empty()) {
-            return fatal_start_error(o.model + " lacks the dense, dense.index, experts, experts.layout or hc8 section");
+        {
+            try {
+                const basalt::GgufFile pack_meta(o.native_shards.front());
+                if (const std::string refused = geometry_from_meta(pack_meta, gm); !refused.empty())
+                    return fatal_start_error(o.model + ": " + refused);
+                select_shape(gm);
+            } catch (const std::exception& e) {
+                return fatal_start_error(o.model + ": " + e.what());
+            }
+            dense_pack = gm.dense();
+            if (dense_pack) {
+                o.expert_cache = 0;
+                o.no_pool = true;
+                o.resident_cpu_experts = false;
+                o.mmap_experts = false;
+                o.adapt_every = 0;
+                o.expert_profile_save.clear();
+            }
         }
+        if (srcs.dense.empty() || srcs.dense_index.empty() || srcs.hc8.empty() ||
+            (!dense_pack && (srcs.experts.empty() || srcs.experts_layout.empty()))) {
+            return fatal_start_error(o.model + (dense_pack ? " lacks the dense, dense.index or hc8 section"
+                                                           : " lacks the dense, dense.index, experts, experts.layout or hc8 section"));
+        }
+        if (dense_pack && !srcs.experts.empty())
+            return fatal_start_error(o.model + " is a dense model (no expert_count) and has an experts section");
         if (!srcs.mtp_dense.empty() && !srcs.mtp_dense_index.empty() && !srcs.mtp_experts.empty()) o.mtp = o.model;
         // the expert profile: the one --expert-profile names, else the engine's for this model when it has one
         uint64_t prof_bytes = 0;
-        if (!o.expert_profile.empty()) {
+        if (dense_pack) {
+            o.expert_profile.clear();
+        } else if (!o.expert_profile.empty()) {
             if (!basalt::platform::file_size(o.expert_profile, prof_bytes) || prof_bytes == 0) {
                 return fatal_start_error("--expert-profile " + o.expert_profile + ": no such file, or it is empty");
             }
@@ -61,12 +88,12 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     const basalt::core::ExpertFiles expert_files = basalt::core::ExpertFiles::from(srcs);
     // ---- two or more cards: what they do together is priced and the cheapest mechanism the engine has runs (one card:
     // nothing to choose, and no other card is touched)
-    if (chosen_cards.size() >= 2) {
+    if (chosen_cards.size() >= 2 && !dense_pack) {
         basalt::program::MgModel mm;
-        mm.layers = 48;
+        mm.layers = (int) gm.n_layers;
         mm.blob_bytes = 2760000;
-        mm.exchange_mib_per_token = 2560.0 * 4.0 / 10240.0;
-        mm.pairs = (int64_t) mm.layers * 512;
+        mm.exchange_mib_per_token = (double) gm.n_embd * 4.0 / 10240.0;
+        mm.pairs = (int64_t) gm.n_layers * gm.n_expert;
         mm.blob_bytes = srcs.experts.bytes > 0 ? srcs.experts.bytes / (uint64_t) mm.pairs : mm.blob_bytes;
         mm.main_overhead = srcs.dense.bytes + (7ull << 29);
         mm.peer_overhead = 5ull << 28;
@@ -194,10 +221,10 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     const bool no_spec = cli::normalize_speculation_options(o);
     basalt::core::layer_set_shared_early(true);
     {
-        // the source tensors hold the PLE table
+        // the source tensors hold the PLE table (a pack without per-layer embeddings has neither it nor the layer's weights)
         try {
             const basalt::GgufModel model(o.native_shards);
-            if (model.find("per_layer_token_embd.weight") == nullptr) {
+            if (model.find("per_layer_token_embd.weight") == nullptr && model.find("blk.1.ple_key.weight") != nullptr) {
                 basalt::log::error("basalt generate", "%s has no per_layer_token_embd.weight", o.model.c_str());
                 return 2;
             }
@@ -225,11 +252,16 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     // Where the experts live.  The model keeps every quantized tensor in its GGUF form, so its experts run in verify
     // windows only (--spec) and its dense projections, head and embedding come from the source tensors.
     {
-        const basalt::core::ModelGeometry g0;
+        const basalt::core::ModelGeometry& g0 = gm;
+        if (g0.dense()) {   // no experts: an empty layout, and none of the checks and the report below
+            basalt::kernels::cpu::expert_layout_none(g0.n_layers);
+            basalt::log::info("basalt generate", "dense model: %lld layers, feed-forward width %lld, no experts", (long long) g0.n_layers,
+                              (long long) g0.n_ff);
+        }
         std::vector<uint8_t> text;
-        bool layout_ok = basalt::core::read_range(srcs.experts_layout, text, err) &&
+        bool layout_ok = g0.dense() || (basalt::core::read_range(srcs.experts_layout, text, err) &&
                          basalt::kernels::cpu::expert_layout_load_text(std::string(text.begin(), text.end()), g0.n_layers,
-                                                                       g0.n_expert, err, g0.n_embd, g0.n_ff);
+                                                                       g0.n_expert, err, g0.n_embd, g0.n_ff));
         if (!layout_ok) {
             return fatal_start_error(err);
         }
@@ -249,14 +281,13 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                               basalt::ggml_type_name((uint32_t) f.d_type), f.gu_type, f.up_type, f.d_type);
                 return fatal_start_error(msg);
             }
-            // Q6_K experts run on the fast kernels only (decode-once grouped / device-planned tail, MMQ prefill, CPU
-            // dot): a pair or shape outside them is refused rather than routed to a general path.
-            if ((f.gu_type == 14 || f.d_type == 14) &&
-                (!basalt::kernels::dec_moe_formats_ok(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.up_type) ||
-                 !basalt::prefill::mmq::fits(f.gu_type, 2 * f.n_ff) || !basalt::prefill::mmq::fits(f.d_type, f.n_embd))) {
+            // Q6_K experts never use the FP16 prefill fallback: require MMQ coverage for their dimensions.
+            if ((f.gu_type == 14 || f.up_type == 14 || f.d_type == 14) &&
+                (!basalt::prefill::mmq::fits(f.gu_type, f.up_type == f.gu_type ? 2 * f.n_ff : f.n_ff) ||
+                 !basalt::prefill::mmq::fits(f.up_type, f.n_ff) || !basalt::prefill::mmq::fits(f.d_type, f.n_embd))) {
                 char msg[224];
-                std::snprintf(msg, sizeof msg, "layer %lld's experts are %s/%s: Q6_K experts have fast kernels only "
-                                               "for the covered pairs and shapes",
+                std::snprintf(msg, sizeof msg, "layer %lld's experts are %s/%s: Q6_K experts need MMQ kernels "
+                                               "for the layer's shapes",
                               (long long) l, basalt::ggml_type_name((uint32_t) f.gu_type),
                               basalt::ggml_type_name((uint32_t) f.d_type));
                 return fatal_start_error(msg);
@@ -287,6 +318,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     // slower link it must shrink or the window waits for it.  The real H2D bandwidth is probed once; from 20 GB/s up
     // the default stays.
     double main_link_gbps = 0;   // the probed host->device bandwidth (the prompt-time split's price reads it)
+    if (dense_pack) o.pcie_frac = 0.0;
     if (o.pcie_frac < 0.0) {
         const double base = 0.55;
         std::string bursts;
@@ -301,7 +333,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             basalt::log::warn("basalt generate", "PCIe probe failed -> pcie_frac default %.2f", base);
         }
     }
-    if (!basalt::kernels::cpu::cpu_avx512_ok())
+    if (!dense_pack && !basalt::kernels::cpu::cpu_avx512_ok())
         basalt::log::warn("basalt generate", "this CPU has no AVX-512: the expert kernels run on %s "
                              "(multi-token for the i-quant gate/up rows)",
                      !basalt::kernels::cpu::cpu_avx2_ok() ? "ggml-cpu vec_dot (no AVX2)" : "AVX-2");

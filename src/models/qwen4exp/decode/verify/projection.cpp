@@ -1,6 +1,7 @@
 #include "common.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
+#include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include <cmath>
@@ -21,12 +22,17 @@ void note_fallback(const char* what, int a, int b) {
 }
 // a dense projection of the window: dense_tc where dense_tc_mask has the projection's bit and the type, else
 // native_mmvq (either one for every window width, so a column's value never depends on T)
-void dense_proj(int bit, int type, const void* w, const void* xq, float* y, int n_in, int n_out, int n, void* s) {
+void dense_proj(int bit, int type, const void* w, const void* xq, float* y, int n_in, int n_out, int n, void* s,
+                const float* x_f32) {
+    if (type == 30 && x_f32 != nullptr) {
+        kernels::bf16_gemv_fp32_mmvf_cols(x_f32, static_cast<const uint16_t*>(w), y, n_in, n_out, n, s);
+        return;
+    }
     if ((kernels::dense_tc_mask() & bit) && kernels::dense_tc_supported(type, n_in, n_out, w) &&
         kernels::dense_tc_type_on(type))
         kernels::dense_tc(type, w, xq, y, n_in, n_out, n, s);
     else {
-        if (kernels::dense_tc_mask() & bit) note_fallback("dense_tc projection on native_mmvq", bit, type);
+        if (type != 30 && (kernels::dense_tc_mask() & bit)) note_fallback("dense_tc projection on native_mmvq", bit, type);
         kernels::native_mmvq(type, w, xq, y, n_in, n_out, n, s);
     }
 }

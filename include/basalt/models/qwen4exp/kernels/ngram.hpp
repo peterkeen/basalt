@@ -21,14 +21,18 @@
 // All of those are asserted observable in `ple_parity.cpp` rather than trusted.
 #pragma once
 
+#include "basalt/artifact/gguf_reader.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
+
 #include <cstdint>
 #include <string>
 
 namespace basalt::kernels {
 
-// ---- geometry, every value confirmed against the artifact ----
-inline constexpr int NG_N_EMBD = 2560;          // n_embd
-inline constexpr int PLE_HEAD_DIM = 160;        // qwen4exp.embedding_length_per_layer_input
+// ---- geometry, every value confirmed against Flash-Next's artifact.  Another model's widths are its own: the table's row
+// width is n_embd / 16 (the table's ne0, PleTable::head_dim), the block's widths the active shape's (ple_n_embd).
+inline constexpr int NG_N_EMBD = 2560;          // Flash-Next's n_embd
+inline constexpr int PLE_HEAD_DIM = 160;        // Flash-Next's qwen4exp.embedding_length_per_layer_input, the widest row read
 inline constexpr int NGRAM_SIZE = 3;            // qwen4exp.ple.ngram_size
 inline constexpr int HEADS_PER_NGRAM = 8;       // qwen4exp.ple.heads_per_ngram
 inline constexpr int PLE_N_HEADS = (NGRAM_SIZE - 1) * HEADS_PER_NGRAM;   // 16
@@ -36,6 +40,9 @@ inline constexpr int PLE_CONV_KERNEL = 4;       // qwen4exp.ple.conv_kernel
 inline constexpr int32_t PLE_EOS_TOKEN_ID = 248044;
 inline constexpr int NG_HC = 4;                 // hyper_connection.count
 inline constexpr int NG_HC_DIM = NG_HC * NG_N_EMBD;                      // 10240
+/// The loaded model's widths for the PLE block (the active shape's hidden size; a PLE pack's table rows are a sixteenth of it).
+inline int ple_n_embd() { return models::qwen4exp::active_shape().embd; }
+inline int ple_hc_dim() { return NG_HC * ple_n_embd(); }
 inline constexpr int NG_HIST = (PLE_CONV_KERNEL - 1) * NGRAM_SIZE;       // 9
 inline constexpr int32_t TOKEN_NULL = -1;       // LLAMA_TOKEN_NULL
 inline constexpr float NG_RMS_EPS = 1e-6f;
@@ -64,8 +71,12 @@ struct PleConsts {
     uint64_t mult[NGRAM_SIZE];
     uint64_t vocab[PLE_N_HEADS];
     uint64_t offset[PLE_N_HEADS];
+    int32_t eos = PLE_EOS_TOKEN_ID;   ///< the id that ends a document: the history behind it is cut
 };
 PleConsts ple_artifact_consts();
+/// The constants a pack's metadata states (`qwen4exp.ple.layer_multipliers`, `ple.head_vocab_sizes`, `ple.head_offsets`, and
+/// `ple.eos_token_id` when it names one), which are the n-gram hash of that model. Empty string on success.
+std::string ple_consts_from_meta(const GgufFile& g, PleConsts& out);
 
 /// `mixed_n = (ctx[0]*m[0]) ^ (ctx[1]*m[1]) ^ ... ^ (ctx[n-1]*m[n-1])` in uint64.
 ///
@@ -97,12 +108,12 @@ int iq4nl_code(int code);
 ///     y[j + QK4_NL/2] = d * kvalues[qs[j] >> 4];
 /// so byte j carries elements j and j+16 - NOT 2j and 2j+1, which is the natural reading and which produces
 /// a perfectly plausible embedding of the wrong 160 values.
-void iq4nl_dequant_row(const uint8_t* row, float* out160);
+void iq4nl_dequant_row(const uint8_t* row, float* out160, int hd = PLE_HEAD_DIM);
 
 /// One 90-byte NVFP4_32 row -> 160 floats: five 18-byte blocks of {d[2] UE4M3, qs[16] E2M1}, multiplied by `scale`
 /// (`qwen4exp.ple.scale`, 1.0 when absent). Within each 16-value sub-block s, qs[8 s + j] holds element j in its low
 /// nibble and element j + 8 in its high nibble.
-void nvfp4_ple_dequant_row(const uint8_t* row, float scale, float* out160);
+void nvfp4_ple_dequant_row(const uint8_t* row, float scale, float* out160, int hd = PLE_HEAD_DIM);
 
 /// How the table's rows are read. `Direct` is the default: 4 KiB reads from the SSD (platform::DirectFile),
 /// so the table never occupies the process's memory. `Mmap` is the earlier memory-mapped path, kept as the
@@ -179,7 +190,9 @@ public:
     /// True when `PleIoOptions::lock` was asked for and the whole table was locked (false: pages only pre-touched).
     bool locked() const;
     uint64_t rows() const;
-    /// "IQ4_NL" or "Q5_0".
+    /// Values per row (the table's ne0: n_embd / 16, 160 for Flash-Next); a gathered token is 16 rows of it.
+    int head_dim() const;
+    /// "IQ4_NL", "Q5_0", "Q5_1", "Q8_0", "BF16" or "NVFP4_32".
     const char* format() const;
 
     /// 16 row indices -> 2560 floats.  The gathered rows are flattened HEAD-SLOWEST: row h's 160 values

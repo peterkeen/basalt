@@ -3,6 +3,7 @@
 // The per-token arithmetic of every kernel here is transcribed from its single-token original (fused_gdn.cu,
 // elementwise.cu) with the same operation order, so a verify window reproduces plain decode bit for bit.
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/wait_abort.hpp"
 #include "basalt/kernels/dp4a.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -600,7 +601,8 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_layers_seg_kernel(GdnCommi
     commit_layers_body(a, n, conv_blocks);
 }
 
-// n tokens from `state` (written back when `write`)
+// n tokens from `state` (written back when `write`); SILU: the output gate is silu(z), else sigmoid(z)
+template <bool SILU>
 __device__ __forceinline__ void gdn_step_norm_body(float* __restrict__ state, const float* __restrict__ hbuf, int C,
                                                    const float* __restrict__ gate, const float* __restrict__ beta,
                                                    const float* __restrict__ z, const float* __restrict__ gamma,
@@ -664,7 +666,7 @@ __device__ __forceinline__ void gdn_step_norm_body(float* __restrict__ state, co
             const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
             const float scale = rsqrtf(ss / (float) S + eps);
             const float zz = z[(size_t) t * value_dim + head * S + col];
-            y[(size_t) t * value_dim + head * S + col] = oc * scale * gamma[col] * (1.0f / (1.0f + __expf(-zz)));
+            y[(size_t) t * value_dim + head * S + col] = oc * scale * gamma[col] * (SILU ? zz / (1.0f + __expf(-zz)) : 1.0f / (1.0f + __expf(-zz)));
         }
     }
     if (write && n > 0) {
@@ -673,6 +675,7 @@ __device__ __forceinline__ void gdn_step_norm_body(float* __restrict__ state, co
     }
 }
 
+template <bool SILU>
 __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __restrict__ state,
                                                                      const float* __restrict__ hbuf, int C,
                                                                      const float* __restrict__ gate,
@@ -682,11 +685,12 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
                                                                      float* __restrict__ y, int h_k, int h_v, int T,
                                                                      const int32_t* __restrict__ n_keep, int t_out_begin) {
     pdl_wait();
-    gdn_step_norm_body(state, hbuf, C, gate, beta, z, gamma, eps, y, h_k, h_v, n_keep ? *n_keep : T, n_keep != nullptr,
+    gdn_step_norm_body<SILU>(state, hbuf, C, gate, beta, z, gamma, eps, y, h_k, h_v, n_keep ? *n_keep : T, n_keep != nullptr,
                        t_out_begin);
 }
 
 // the verify form over a segmented window: block row y is a segment's first row; the state is only read
+template <bool SILU>
 __global__ void __launch_bounds__(S * RG) gdn_step_norm_seg_kernel(const SegRow* __restrict__ rows, size_t state_off,
                                                                    const float* __restrict__ hbuf, int C,
                                                                    const float* __restrict__ gate,
@@ -698,7 +702,7 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_seg_kernel(const SegRow*
     const SegRow r = rows[blockIdx.y];
     if (r.j != 0) return;
     const size_t vd = (size_t) S * h_v;
-    gdn_step_norm_body(r.gdn + state_off, hbuf + (size_t) r.row0 * C, C, gate + (size_t) r.row0 * h_v,
+    gdn_step_norm_body<SILU>(r.gdn + state_off, hbuf + (size_t) r.row0 * C, C, gate + (size_t) r.row0 * h_v,
                        beta + (size_t) r.row0 * h_v, z + r.row0 * vd, gamma, eps, y + r.row0 * vd, h_k, h_v, r.n, false, 0);
 }
 
@@ -1036,6 +1040,88 @@ void dense_steps(const int32_t* cells, int n, int32_t* steps, void* stream) {
     check("dense_steps");
 }
 
+namespace {
+__global__ void __launch_bounds__(128) mtp_bf16_experts_gu_kernel(const uint16_t* __restrict__ experts,
+                                                                  const int32_t* __restrict__ ids,
+                                                                  const float* __restrict__ x,
+                                                                  float* __restrict__ gate_up,
+                                                                  int k_per_tok, int n_embd, int n_ff) {
+    const int e = (int) blockIdx.y;
+    const int r = (int) blockIdx.x * 4 + (int) (threadIdx.x >> 5);
+    const int lane = (int) (threadIdx.x & 31);
+    if (r >= n_ff) return;
+    const int32_t eid = ids[e];
+    if (eid < 0) {
+        if (lane == 0) gate_up[(size_t) e * n_ff + r] = 0.0f;
+        return;
+    }
+    const size_t stride = (size_t) 3 * n_embd * n_ff;
+    const uint32_t* wg = reinterpret_cast<const uint32_t*>(experts + (size_t) eid * stride + (size_t) r * n_embd);
+    const uint32_t* wu = reinterpret_cast<const uint32_t*>(experts + (size_t) eid * stride + (size_t) (n_ff + r) * n_embd);
+    const float2* xt = reinterpret_cast<const float2*>(x + (size_t) (e / k_per_tok) * n_embd);
+    float acc_g = 0.0f, acc_u = 0.0f;
+    for (int p = lane; p < n_embd / 2; p += 32) {
+        const uint32_t g2 = wg[p], u2 = wu[p];
+        const float2 xv = xt[p];
+        acc_g = __fmaf_rn(f32_from_bf16((uint16_t) g2), xv.x, acc_g);
+        acc_g = __fmaf_rn(f32_from_bf16((uint16_t) (g2 >> 16)), xv.y, acc_g);
+        acc_u = __fmaf_rn(f32_from_bf16((uint16_t) u2), xv.x, acc_u);
+        acc_u = __fmaf_rn(f32_from_bf16((uint16_t) (u2 >> 16)), xv.y, acc_u);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        acc_g += __shfl_xor_sync(0xffffffffu, acc_g, off);
+        acc_u += __shfl_xor_sync(0xffffffffu, acc_u, off);
+    }
+    if (lane == 0) gate_up[(size_t) e * n_ff + r] = __fdividef(acc_g, 1.0f + __expf(-acc_g)) * acc_u;
+}
+
+__global__ void __launch_bounds__(128) mtp_bf16_experts_down_kernel(const uint16_t* __restrict__ experts,
+                                                                    const int32_t* __restrict__ ids,
+                                                                    const float* __restrict__ gate_up,
+                                                                    float* __restrict__ parts,
+                                                                    int n_embd, int n_ff) {
+    const int e = (int) blockIdx.y;
+    const int c = (int) blockIdx.x * 4 + (int) (threadIdx.x >> 5);
+    const int lane = (int) (threadIdx.x & 31);
+    if (c >= n_embd) return;
+    const int32_t eid = ids[e];
+    if (eid < 0) {
+        if (lane == 0) parts[(size_t) e * n_embd + c] = 0.0f;
+        return;
+    }
+    const size_t stride = (size_t) 3 * n_embd * n_ff;
+    const uint32_t* wd = reinterpret_cast<const uint32_t*>(
+        experts + (size_t) eid * stride + (size_t) 2 * n_ff * n_embd + (size_t) c * n_ff);
+    const float2* gu = reinterpret_cast<const float2*>(gate_up + (size_t) e * n_ff);
+    float acc = 0.0f;
+    for (int p = lane; p < n_ff / 2; p += 32) {
+        const uint32_t d2 = wd[p];
+        const float2 gv = gu[p];
+        acc = __fmaf_rn(f32_from_bf16((uint16_t) d2), gv.x, acc);
+        acc = __fmaf_rn(f32_from_bf16((uint16_t) (d2 >> 16)), gv.y, acc);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, off);
+    if (lane == 0) parts[(size_t) e * n_embd + c] = acc;
+}
+}  // namespace
+
+void mtp_bf16_experts(const uint16_t* experts, const int32_t* ids, const float* x, float* gate_up_scratch,
+                      float* parts_out, int T, int k_per_tok, int n_embd, int n_ff, void* stream) {
+    const int entries = T * k_per_tok;
+    if (entries <= 0 || (n_embd & 1) != 0 || (n_ff & 1) != 0) {
+        basalt::log::error("basalt", "mtp_bf16_experts: invalid dimensions");
+        std::exit(1);
+    }
+    const cudaStream_t cs = (cudaStream_t) stream;
+    mtp_bf16_experts_gu_kernel<<<dim3((unsigned) ((n_ff + 3) / 4), (unsigned) entries), 128, 0, cs>>>(
+        experts, ids, x, gate_up_scratch, k_per_tok, n_embd, n_ff);
+    mtp_bf16_experts_down_kernel<<<dim3((unsigned) ((n_embd + 3) / 4), (unsigned) entries), 128, 0, cs>>>(
+        experts, ids, gate_up_scratch, parts_out, n_embd, n_ff);
+    check("mtp_bf16_experts");
+}
+
 void gdn_conv_l2_multi(const float* history, const float* qkv, const float* conv_w, float* h, int channels,
                        int qk_heads, float eps, int n_tok, void* stream, int t_begin) {
     if (!history || !qkv || !conv_w || !h || channels % S != 0 || n_tok < 1 || n_tok > kVerifyMaxT) {
@@ -1060,13 +1146,17 @@ void gdn_conv_l2_seg(const SegRow* rows, size_t hist_off, const float* qkv, cons
 
 void gdn_step_norm_seg(const SegRow* rows, size_t state_off, const float* h, int conv_channels, const float* gate,
                        const float* beta, const float* z, const float* gamma, float eps, float* y, int h_k, int h_v,
-                       int n_rows, void* stream) {
+                       int n_rows, void* stream, bool silu) {
     if (!rows || !h || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v % h_k || n_rows < 1) {
         basalt::log::error("basalt", "gdn_step_norm_seg: invalid arguments");
         std::exit(1);
     }
-    launch_pdl(gdn_step_norm_seg_kernel, dim3((unsigned) h_v, (unsigned) n_rows), dim3(S, RG), 0, (cudaStream_t) stream,
-               rows, state_off, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v);
+    if (silu)
+        launch_pdl(gdn_step_norm_seg_kernel<true>, dim3((unsigned) h_v, (unsigned) n_rows), dim3(S, RG), 0, (cudaStream_t) stream,
+                   rows, state_off, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v);
+    else
+        launch_pdl(gdn_step_norm_seg_kernel<false>, dim3((unsigned) h_v, (unsigned) n_rows), dim3(S, RG), 0, (cudaStream_t) stream,
+                   rows, state_off, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v);
     check("gdn_step_norm_seg");
 }
 
@@ -1156,7 +1246,7 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
 
 void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
-                         const int32_t* n_keep, void* stream, int t_out_begin) {
+                         const int32_t* n_keep, void* stream, int t_out_begin, bool silu) {
     if (!state || !h || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v % h_k || n_tok < 1 ||
         n_tok > kVerifyMaxT) {
         basalt::log::error("basalt", "gdn_step_norm_multi: invalid arguments");
@@ -1166,8 +1256,12 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
         gdn_step_commit_kernel<<<dim3((unsigned) h_v, 4u), dim3(32, RG), 0, (cudaStream_t) stream>>>(
             state, h, conv_channels, gate, beta, h_k, h_v, n_keep);
     } else {
-        launch_pdl(gdn_step_norm_multi_kernel, dim3((unsigned) h_v), dim3(S, RG), 0, (cudaStream_t) stream,
-                   state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, n_keep, t_out_begin);
+        if (silu)
+            launch_pdl(gdn_step_norm_multi_kernel<true>, dim3((unsigned) h_v), dim3(S, RG), 0, (cudaStream_t) stream,
+                       state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, n_keep, t_out_begin);
+        else
+            launch_pdl(gdn_step_norm_multi_kernel<false>, dim3((unsigned) h_v), dim3(S, RG), 0, (cudaStream_t) stream,
+                       state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, n_keep, t_out_begin);
     }
     check("gdn_step_norm_multi");
 }

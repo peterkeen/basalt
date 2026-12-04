@@ -97,7 +97,7 @@ void gdn_conv_l2_seg(const SegRow* rows, size_t hist_off, const float* qkv, cons
 /// state_off: floats from `gdn` to the layer's state.
 void gdn_step_norm_seg(const SegRow* rows, size_t state_off, const float* h, int conv_channels, const float* gate,
                        const float* beta, const float* z, const float* gamma, float eps, float* y, int h_k, int h_v,
-                       int n_rows, void* stream);
+                       int n_rows, void* stream, bool silu = false);
 /// gdn_commit_layers over every segment of a window: segment s keeps rows[s.row0].n_keep rows of its own state.  The
 /// layers' rows (h, qkv, gate, beta) are laid out as in GdnCommitLayers with the window's rows in each; state of
 /// layer l at gdn + state_off + l * state_stride.
@@ -119,9 +119,10 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
 /// The recurrence + output norm for T tokens (h = (T, conv_channels) as q|k|v, gate/beta (T, h_v), z/y
 /// (T, value_dim)).  With `n_keep == nullptr` the state is read and NOT written (verify); otherwise the first
 /// *n_keep tokens are run and the state is written (commit; `y` may be scratch).  Bitwise `fused_gdn_step_norm`.
+/// `silu`: the output gate is silu(z) instead of sigmoid(z).
 void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
-                         const int32_t* n_keep, void* stream, int t_out_begin = 0);
+                         const int32_t* n_keep, void* stream, int t_out_begin = 0, bool silu = false);
 /// Spin until *flag >= value (a mapped host flag).  The value is fixed at capture, so several rings can be
 /// outstanding at once (the split verify window keeps two).
 void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream);
@@ -221,5 +222,10 @@ void dense_steps(const int32_t* cells, int n, int32_t* steps, void* stream);
 /// A sliding attention window: for `n` step records (kStepCount ints each, n_kv at [1]) the selection becomes the
 /// last `window` cells: ids[q * ids_stride + j] = max(0, n_kv - window) + j and the record's width = the count.
 void window_ids(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_stride, void* stream);
+/// BF16 routed experts for the MTP draft layer: `experts` holds [gate | up | down] BF16 matrices per expert,
+/// `ids` holds `T * k_per_tok` device expert indices, `x` is `[T, n_embd]` FP32, `gate_up_scratch` has `T * k_per_tok * n_ff`
+/// floats, and `parts_out` receives `[T * k_per_tok, n_embd]` FP32 expert outputs.
+void mtp_bf16_experts(const uint16_t* experts, const int32_t* ids, const float* x, float* gate_up_scratch,
+                      float* parts_out, int T, int k_per_tok, int n_embd, int n_ff, void* stream);
 
 }  // namespace basalt::kernels

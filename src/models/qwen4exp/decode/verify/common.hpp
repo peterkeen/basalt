@@ -37,6 +37,7 @@ inline basalt::kernels::QsaShapes shapes_of(const ModelGeometry& g) {
     s.head_dim = g.head_dim;
     s.idx_n_head = g.idx_q_heads;
     s.idx_dim = g.idx_key_dim;
+    s.idx_top_k = g.idx_top_k; s.idx_block = g.idx_block; s.n_rot = g.n_rot;
     return s;
 }
 
@@ -60,7 +61,8 @@ inline bool native_of(const WeightRef* w, const std::string& name, std::string& 
 constexpr int kCommitBlocks = 32;
 extern bool g_commit_async;
 void note_fallback(const char* what, int a, int b);
-void dense_proj(int bit, int type, const void* w, const void* xq, float* y, int n_in, int n_out, int n, void* s);
+void dense_proj(int bit, int type, const void* w, const void* xq, float* y, int n_in, int n_out, int n, void* s,
+                const float* x_f32 = nullptr);
 double card_bandwidth(int dev);
 
 }  // namespace basalt::core::verify_detail

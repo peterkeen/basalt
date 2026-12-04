@@ -34,7 +34,8 @@ bool eligible(const basalt::TensorInfo& tensor, bool include_ple_key) {
         return include_ple_key && (tensor.type == 42 || tensor.type == 18 || tensor.type == 23 || tensor.type == 8);
     static const char* suffixes[] = {".attn_qkv.weight", ".attn_gate.weight", ".ssm_out.weight",
         ".attn_q.weight", ".attn_k.weight", ".attn_v.weight", ".attn_output.weight",
-        ".ffn_gate_shexp.weight", ".ffn_up_shexp.weight", ".ffn_down_shexp.weight"};
+        ".ffn_gate_shexp.weight", ".ffn_up_shexp.weight", ".ffn_down_shexp.weight",
+        ".ffn_gate.weight", ".ffn_up.weight", ".ffn_down.weight"};   // (the last three: a dense model's feed-forward)
     for (const char* suffix : suffixes) if (name.ends_with(suffix)) return true;
     return false;
 }
@@ -253,6 +254,13 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 if (!basalt::kernels::native_mmvq_supported(tensor.type)) continue;
                 // the file keeps an unquantized key here, which the PLE reads from the arena
                 if (tensor.name == "blk.1.ple_key.weight" && !ref.quantized()) continue;
+                if (tensor.type == 30 && !ref.quantized() && ref.kind == WeightKind::Bf16InF32 && ref.data != nullptr &&
+                    tensor.shape.size() == 2 && ref.ne0 > 0 && ref.ne0 <= INT_MAX && ref.ne1 > 0 && ref.ne1 <= INT_MAX &&
+                    tensor.shape[0] == (uint64_t) ref.ne0 && tensor.shape[1] == (uint64_t) ref.ne1) {
+                    max_in = (std::max)(max_in, (int) ref.ne0);
+                    pending.push_back(Pending{&ref, 30, 0, const_cast<void*>(ref.data), DevicePtr{}});
+                    continue;
+                }
                 if (!ref.quantized() || tensor.shape.size() != 2 ||
                     ref.ne0 <= 0 || ref.ne0 > INT_MAX || ref.ne1 <= 0 || ref.ne1 > INT_MAX ||
                     tensor.shape[0] != (uint64_t) ref.ne0 || tensor.shape[1] != (uint64_t) ref.ne1) {

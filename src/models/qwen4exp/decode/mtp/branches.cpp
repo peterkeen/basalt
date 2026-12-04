@@ -11,14 +11,18 @@ void MtpDrafter::pf_fork(cudaStream_t from) {
     if (!par_) return;
     const ModelGeometry& g = *g_;
     const int64_t N = g.n_embd, NH = g.n_head, HD = g.head_dim, NKV = g.n_head_kv;
-    auto q8_bytes = [&](int64_t rows, int64_t cols) { return (size_t) (rows * (cols / 32) * 34); };
-    auto pf = [&](const void* w, size_t bytes) { basalt::kernels::dense_tc_l2_prefetch(w, bytes, cs3_); };
+    auto pf_proj = [&](const char* name, int64_t rows, int64_t cols) {
+        if (const void* w = q8(name))
+            basalt::kernels::dense_tc_l2_prefetch(w, (size_t) (rows * (cols / 32) * 34), cs3_);
+        else if (const uint16_t* wb = bf16(name))
+            basalt::kernels::dense_tc_l2_prefetch(wb, (size_t) (rows * cols * 2), cs3_);
+    };
     cudaEventRecord(ev_pf_, from);
     cudaStreamWaitEvent(cs3_, ev_pf_, 0);
-    pf(q8("fc_embedding.weight"), q8_bytes(N, N));
-    pf(q8("self_attn.k_proj.weight"), q8_bytes(NKV * HD, N));
-    pf(q8("self_attn.v_proj.weight"), q8_bytes(NKV * HD, N));
-    pf(q8("self_attn.o_proj.weight"), q8_bytes(N, NH * HD));
+    pf_proj("fc_embedding.weight", N, N);
+    pf_proj("self_attn.k_proj.weight", NKV * HD, N);
+    pf_proj("self_attn.v_proj.weight", NKV * HD, N);
+    pf_proj("self_attn.o_proj.weight", N, NH * HD);
     pf_open_ = true;
 }
 

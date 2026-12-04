@@ -20,7 +20,8 @@
 namespace basalt::prefill {
 namespace {
 
-constexpr int S = 128, HK = 16, HV = 48, C = 10240;
+constexpr int S = 128, HK = 16;
+template <int HV> __host__ __device__ constexpr int conv_channels() { return 2 * HK * S + HV * S; }
 constexpr int CK = 16;     // tokens per chunk
 constexpr int DV = 64;     // value columns per recurrence block
 constexpr int NTH = 256;   // threads of both kernels
@@ -102,9 +103,11 @@ struct PrepareShared {
 };
 
 // Block (chunk, value head): row = token in the chunk, 16 threads per row with 8 coordinates each.
+template <int HV>
 __device__ __forceinline__ void gdn_prepare(int bid, const float* __restrict__ h, const float* __restrict__ gate,
                                             const float* __restrict__ beta, float eps, int T, QkChunk* __restrict__ qk_out,
                                             Control* __restrict__ ctl_out) {
+    constexpr int C = conv_channels<HV>();
     __shared__ PrepareShared sm;
     const int tid = threadIdx.x, lane = tid & 31;
     const int head = bid % HV, chunk = bid / HV, qh = head % HK;
@@ -198,10 +201,11 @@ __device__ __forceinline__ void gdn_prepare(int bid, const float* __restrict__ h
         for (int i = tid; i < (int) (sizeof(QkChunk) / 16); i += NTH) qd[i] = qs4[i];
     }
 }
+template <int HV>
 __global__ void __launch_bounds__(NTH, 2) gdn_prepare_kernel(const float* __restrict__ h, const float* __restrict__ gate,
                                                              const float* __restrict__ beta, float eps, int T,
                                                              QkChunk* __restrict__ qk_out, Control* __restrict__ ctl_out) {
-    gdn_prepare(blockIdx.x, h, gate, beta, eps, T, qk_out, ctl_out);
+    gdn_prepare<HV>(blockIdx.x, h, gate, beta, eps, T, qk_out, ctl_out);
 }
 
 struct alignas(256) Stage {
@@ -215,9 +219,11 @@ struct ChunkShared {
     float delta[CK * DV];
 };
 
+template <int HV>
 __device__ __forceinline__ void load_stage(Stage& st, const float* __restrict__ h, const QkChunk* __restrict__ qk,
                                            const Control* __restrict__ ctl, int head, int vstart, int chunk, int chunks,
                                            int T, int tid) {
+    constexpr int C = conv_channels<HV>();
     const uint4* qs = reinterpret_cast<const uint4*>(qk + (int64_t) (head % HK) * chunks + chunk);
     uint4* qd = reinterpret_cast<uint4*>(&st.qk);
 #pragma unroll
@@ -259,6 +265,7 @@ __device__ __forceinline__ void matrix_delta(float (&acc)[4], const float* m, co
 }
 
 // Block (value head, DV-column stripe); warp w owns value columns 8 w .. 8 w + 7 of the stripe, all 128 key rows.
+template <int HV>
 __device__ __forceinline__ void gdn_chunk(int bid, float* __restrict__ state, const float* __restrict__ h,
                                           const QkChunk* __restrict__ qk, const Control* __restrict__ ctl,
                                           float* __restrict__ y, int T, ChunkShared& sm) {
@@ -277,8 +284,8 @@ __device__ __forceinline__ void gdn_chunk(int bid, float* __restrict__ state, co
         const float2 b = *reinterpret_cast<const float2*>(state + (key + 8) * rs + v);
         st[m][0] = a.x; st[m][1] = a.y; st[m][2] = b.x; st[m][3] = b.y;
     }
-    load_stage(sm.stage[0], h, qk, ctl, head, vstart, 0, chunks, T, tid);
-    if (chunks > 1) load_stage(sm.stage[1], h, qk, ctl, head, vstart, 1, chunks, T, tid);
+    load_stage<HV>(sm.stage[0], h, qk, ctl, head, vstart, 0, chunks, T, tid);
+    if (chunks > 1) load_stage<HV>(sm.stage[1], h, qk, ctl, head, vstart, 1, chunks, T, tid);
     for (int chunk = 0; chunk < chunks; ++chunk) {
         if (chunk + 1 < chunks) cp_wait<1>();
         else cp_wait<0>();
@@ -355,7 +362,7 @@ __device__ __forceinline__ void gdn_chunk(int bid, float* __restrict__ state, co
             mma_bf16(st[m], af[0], af[1], af[2], af[3], db[0], db[1]);
         }
         __syncthreads();
-        if (chunk + 2 < chunks) load_stage(sm.stage[chunk & 1], h, qk, ctl, head, vstart, chunk + 2, chunks, T, tid);
+        if (chunk + 2 < chunks) load_stage<HV>(sm.stage[chunk & 1], h, qk, ctl, head, vstart, chunk + 2, chunks, T, tid);
     }
 #pragma unroll
     for (int m = 0; m < MT; ++m) {
@@ -364,18 +371,20 @@ __device__ __forceinline__ void gdn_chunk(int bid, float* __restrict__ state, co
         *reinterpret_cast<float2*>(state + (key + 8) * rs + v) = make_float2(st[m][2], st[m][3]);
     }
 }
+template <int HV>
 __global__ void __launch_bounds__(NTH, 2) gdn_chunk_kernel(float* __restrict__ state, const float* __restrict__ h,
                                                            const QkChunk* __restrict__ qk, const Control* __restrict__ ctl,
                                                            float* __restrict__ y, int T) {
     extern __shared__ __align__(256) unsigned char backing[];
-    gdn_chunk(blockIdx.x, state, h, qk, ctl, y, T, *reinterpret_cast<ChunkShared*>(backing));
+    gdn_chunk<HV>(blockIdx.x, state, h, qk, ctl, y, T, *reinterpret_cast<ChunkShared*>(backing));
 }
 
-// the output norm over a head's 128 columns, into the FP16 copy the out projection reads
+// the output norm over a head's 128 columns, into the FP16 copy (and optional FP32 copy) the out projection reads
 __device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + __expf(-x)); }
+template <int HV>
 __global__ void __launch_bounds__(S) gdn_out_norm_kernel(const float* __restrict__ z, const float* __restrict__ gamma,
                                                          float eps, const float* __restrict__ y,
-                                                         uint16_t* __restrict__ y16) {
+                                                         uint16_t* __restrict__ y16, float* __restrict__ yn, bool silu) {
     __shared__ float wsum[4];
     const int64_t t = blockIdx.x;
     const int head = blockIdx.y, col = threadIdx.x;
@@ -387,8 +396,10 @@ __global__ void __launch_bounds__(S) gdn_out_norm_kernel(const float* __restrict
     if ((col & 31) == 0) wsum[col >> 5] = sp;
     __syncthreads();
     const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
-    const float v = oc * rsqrtf(ss / (float) S + eps) * gamma[col] * sigm(z[t * HV * S + head * S + col]);
-    y16[at] = __half_as_ushort(__float2half_rn(v));
+    const float zv = z[t * HV * S + head * S + col];
+    const float v = oc * rsqrtf(ss / (float) S + eps) * gamma[col] * (silu ? zv * sigm(zv) : sigm(zv));
+    if (y16) y16[at] = __half_as_ushort(__float2half_rn(v));
+    if (yn) yn[at] = v;
 }
 
 void check(const char* what) {
@@ -399,38 +410,47 @@ void check(const char* what) {
     }
 }
 
-}  // namespace
-
-uint64_t gdn_work_bytes(int64_t T) {
-    const int64_t chunks = (T + CK - 1) / CK;
-    return (uint64_t) chunks * (HK * sizeof(QkChunk) + HV * sizeof(Control));
-}
-
-void gdn_recurrence(float* state, const float* h, const float* gate, const float* beta, const float* z,
-                    const float* gamma, float eps, void* work, float* y, uint16_t* y16, int64_t T, void* stream) {
+template <int HV>
+void recurrence_impl(float* state, const float* h, const float* gate, const float* beta, const float* z,
+                     const float* gamma, float eps, void* work, float* y, uint16_t* y16, int64_t T, void* stream,
+                     basalt::kernels::GdnGate act, float* yn) {
     if (T > 0) {
         const cudaStream_t s = (cudaStream_t) stream;
         const int chunks = (int) ((T + CK - 1) / CK);
         QkChunk* qk = static_cast<QkChunk*>(work);
         Control* ctl = reinterpret_cast<Control*>(qk + (int64_t) HK * chunks);
-        gdn_prepare_kernel<<<(unsigned) (HV * chunks), NTH, 0, s>>>(h, gate, beta, eps, (int) T, qk, ctl);
-        // the shared-memory opt-in is per device (a layer split runs this on several, from different threads)
+        gdn_prepare_kernel<HV><<<(unsigned) (HV * chunks), NTH, 0, s>>>(h, gate, beta, eps, (int) T, qk, ctl);
         static std::atomic<bool> attr[64];
         int dev = 0;
         cudaGetDevice(&dev);
         if (dev < 0 || dev >= 64) { basalt::log::error("basalt", "gdn_recurrence: device %d out of range", dev); std::abort(); }
         if (!attr[dev].load(std::memory_order_acquire)) {
-            if (cudaFuncSetAttribute(gdn_chunk_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+            if (cudaFuncSetAttribute(gdn_chunk_kernel<HV>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                      (int) sizeof(ChunkShared)) != cudaSuccess) {
                 basalt::log::error("basalt", "gdn_recurrence: shared-memory opt-in failed");
                 std::abort();
             }
             attr[dev].store(true, std::memory_order_release);
         }
-        gdn_chunk_kernel<<<HV * (S / DV), NTH, sizeof(ChunkShared), s>>>(state, h, qk, ctl, y, (int) T);
-        gdn_out_norm_kernel<<<dim3((unsigned) T, HV), S, 0, s>>>(z, gamma, eps, y, y16);
+        gdn_chunk_kernel<HV><<<HV * (S / DV), NTH, sizeof(ChunkShared), s>>>(state, h, qk, ctl, y, (int) T);
+        gdn_out_norm_kernel<HV><<<dim3((unsigned) T, HV), S, 0, s>>>(z, gamma, eps, y, y16, yn,
+                                                                     act == basalt::kernels::GdnGate::Silu);
     }
     check("gdn_recurrence");
+}
+
+}  // namespace
+
+uint64_t gdn_work_bytes(int64_t T, int v_heads) {
+    const int64_t chunks = (T + CK - 1) / CK;
+    return (uint64_t) chunks * (HK * sizeof(QkChunk) + (uint64_t) v_heads * sizeof(Control));
+}
+
+void gdn_recurrence(float* state, const float* h, const float* gate, const float* beta, const float* z,
+                    const float* gamma, float eps, void* work, float* y, uint16_t* y16, int64_t T, void* stream,
+                    basalt::kernels::GdnGate act, float* yn, uint8_t* /*y8*/, float* /*y8_scale*/, int v_heads) {
+    if (v_heads == 32) recurrence_impl<32>(state, h, gate, beta, z, gamma, eps, work, y, y16, T, stream, act, yn);
+    else recurrence_impl<48>(state, h, gate, beta, z, gamma, eps, work, y, y16, T, stream, act, yn);
 }
 
 }  // namespace basalt::prefill

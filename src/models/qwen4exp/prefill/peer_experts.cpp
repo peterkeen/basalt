@@ -71,6 +71,7 @@ bool Prefill::Run::Chunk::Experts::Group::peer_experts() {
             fg.down_off = down_off;
             fg.tail_off = tail_off;
             fg.h = pp->f_h; fg.dm = lv.out;
+            fg.n_embd = (int) N; fg.ff = (int) FF;
             fg.a4h = pp->f_a4h; fg.gsh = pp->f_gsh; fg.toh = pp->f_toh; fg.rel = pp->f_toh + (MMQ_GROUP + 1);
             fp4::run_group(fg, pp->G, stream);
         };
@@ -116,7 +117,7 @@ bool Prefill::Run::Chunk::Experts::Group::peer_experts() {
         };
         L.act = [native, tail, down_at](const float* gu, float* h, const PeerShare::Launch& lv, void* stream) {
             const float* sc = native && tail ? grp_scales((uint8_t*) lv.stage + down_at) + 4 * lv.q0 : nullptr;
-            mmq::swiglu(gu, h, lv.rows, 640, !native, stream, sc, lv.bounds, lv.n);
+            mmq::swiglu(gu, h, lv.rows, FF, !native, stream, sc, lv.bounds, lv.n);
         };
     }
     return P.share->run(L, m.mixed, (int) T, ex, m.Dm + (size_t) rows_local * N, m.cs, err);

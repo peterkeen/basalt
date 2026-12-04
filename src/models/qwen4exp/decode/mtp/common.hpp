@@ -24,6 +24,7 @@
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
 #include "basalt/models/qwen4exp/kernels/native_moe.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/kernels/native_qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/native_rope.hpp"
@@ -78,5 +79,6 @@ constexpr int64_t kDraftCtxPickRows = 64;
 double ms_since(Clock::time_point t);
 basalt::kernels::QsaShapes shapes_of(const ModelGeometry& g);
 bool read_file(const FileRange& r, std::vector<uint8_t>& out);
+uint64_t mtp_expert_blob_bytes(const MtpFiles& files, int64_t n_embd, int64_t n_ff);
 
 }

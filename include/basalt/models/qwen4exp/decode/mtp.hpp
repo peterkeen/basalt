@@ -43,12 +43,16 @@ constexpr int kMtpChainMax = 16;
 /// The drafter's files: the `mtp/...` sections of a .basalt.
 struct MtpFiles {
     FileRange dense, index, experts, draft_vocab;   ///< dense, dense.index, experts, draft_vocab (optional)
+    int expert_gu_type = 42, expert_up_type = 42, expert_d_type = 42;
     static MtpFiles from(const ModelSources& s) {
         MtpFiles f;
         f.dense = s.mtp_dense;
         f.index = s.mtp_dense_index;
         f.experts = s.mtp_experts;
         f.draft_vocab = s.mtp_draft_vocab;
+        f.expert_gu_type = s.mtp_expert_gu_type;
+        f.expert_up_type = s.mtp_expert_up_type;
+        f.expert_d_type = s.mtp_expert_d_type;
         return f;
     }
 };
@@ -67,6 +71,9 @@ public:
     /// The bytes `load` places on the device (the dense weights and the experts; the K/V and buffers are working
     /// memory), from the section sizes and the dense index.
     static bool plan_bytes(const MtpFiles& files, const ModelGeometry& g, uint64_t& out, std::string& err);
+    /// The draft layer's geometry: the model's widths with the drafter's own expert count (the experts section's blobs; a pruned
+    /// target keeps the canonical drafter).
+    static ModelGeometry draft_geometry(const MtpFiles& files, const ModelGeometry& g);
     /// The prompt's length: prefill() skips the cells the attention window can never reach again.
     void set_prompt_len(int64_t n) { prompt_len_ = n; }
     /// A new request: the draft head's extra rows are cleared, and the tokens of the prompt that the
@@ -268,6 +275,8 @@ private:
     uint8_t* dense_ = nullptr;
     uint64_t dense_bytes_ = 0;
     uint8_t* experts_ = nullptr;
+    int expert_gu_type_ = 42, expert_up_type_ = 42, expert_d_type_ = 42;
+    uint64_t expert_blob_bytes_ = 0;
     void* state_arena_ = nullptr;
     QsaState st_;
     void* arena_ = nullptr;

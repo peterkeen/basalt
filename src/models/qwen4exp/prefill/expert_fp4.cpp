@@ -22,6 +22,7 @@ void Prefill::Run::Chunk::Experts::Group::fp4_flush() {
     fg.down_off = lay.fmt[(size_t) l].down_off;
     fg.tail_off = lay.fmt[(size_t) l].bytes - lay.fmt[(size_t) l].tail;
     fg.h = m.H; fg.dm = m.Dm;
+    fg.n_embd = (int) N; fg.ff = (int) FF;
     fg.a4h = fp.a4h; fg.gsh = fp.gsh; fg.toh = fp.toh; fg.rel = fp.rel;
     fp4::run_group(fg, (int64_t) group_rows_cap((size_t) m.T), m.cs);
     if (gg_nslots > 0) {   // the blobs are read: give the ring slots back

@@ -106,12 +106,25 @@ void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
     if (n_tok < 1 || n_tok > 8 || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream)
         throw std::invalid_argument("shared_expert_multi: needs 1..8 tokens, native weights, scratch and a stream");
     cudaStream_t cs = (cudaStream_t) stream;
-    native_quantize_q8_1(x, nw.q8_1, (int) n_embd, n_tok, stream);
+    if (nw.gate_type != 30 || nw.up_type != 30)
+        native_quantize_q8_1(x, nw.q8_1, (int) n_embd, n_tok, stream);
     const void* x_q8_1 = nw.q8_1;
-    native_mmvq(nw.gate_type, nw.gate_data, x_q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
-    native_mmvq(nw.up_type, nw.up_data, x_q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
-    native_swiglu_quantize_q8_1(gate, up, nw.q8_1, (int) n_ff, n_tok, stream);
-    native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
+    if (nw.gate_type == 30)
+        bf16_gemv_fp32_mmvf_cols(x, static_cast<const uint16_t*>(nw.gate_data), gate, n_embd, n_ff, n_tok, stream);
+    else
+        native_mmvq(nw.gate_type, nw.gate_data, x_q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
+    if (nw.up_type == 30)
+        bf16_gemv_fp32_mmvf_cols(x, static_cast<const uint16_t*>(nw.up_data), up, n_embd, n_ff, n_tok, stream);
+    else
+        native_mmvq(nw.up_type, nw.up_data, x_q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
+    if (nw.down_type == 30) {
+        const unsigned g_ff = (unsigned) (((int64_t) n_tok * n_ff + THREADS - 1) / THREADS);
+        native_swiglu_kernel<<<g_ff, THREADS, 0, cs>>>(gate, up, gate, (int) (n_tok * n_ff));
+        bf16_gemv_fp32_mmvf_cols(gate, static_cast<const uint16_t*>(nw.down_data), out, n_ff, n_embd, n_tok, stream);
+    } else {
+        native_swiglu_quantize_q8_1(gate, up, nw.q8_1, (int) n_ff, n_tok, stream);
+        native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
+    }
     if (n_tok > 1) {   // one gemv for all rows (outputs identical), fused sigmoid+scale
         bf16_gemv_fp32_mmvf_multi(x, n_embd, gate_inp_bf16, g, 1, n_embd, 1, n_tok, stream);
         launch_pdl(sigmoid_scale_rows_kernel, dim3((unsigned) ((n_embd + THREADS - 1) / THREADS), (unsigned) n_tok),
@@ -126,21 +139,33 @@ void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
 }
 
 void shared_expert_multi_rows(int n_tok, const NativeSharedWeights& nw, float* gate, float* up, float* out,
-                              int64_t n_embd, int64_t n_ff, void* stream, void* stream2, void* join) {
+                              int64_t n_embd, int64_t n_ff, void* stream, void* stream2, void* join,
+                              const float* x_f32) {
     if (n_tok < 1 || n_tok > 8 || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream ||
         (stream2 != nullptr && join == nullptr))
         throw std::invalid_argument("shared_expert_multi_rows: needs 1..8 tokens, native weights, rows and a stream");
     cudaStream_t cs = (cudaStream_t) stream;
-    native_mmvq(nw.gate_type, nw.gate_data, nw.q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
+    if (nw.gate_type == 30 && x_f32 != nullptr)
+        bf16_gemv_fp32_mmvf_cols(x_f32, static_cast<const uint16_t*>(nw.gate_data), gate, n_embd, n_ff, n_tok, stream);
+    else
+        native_mmvq(nw.gate_type, nw.gate_data, nw.q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
+    void* up_s = stream2 != nullptr ? stream2 : stream;
+    if (nw.up_type == 30 && x_f32 != nullptr)
+        bf16_gemv_fp32_mmvf_cols(x_f32, static_cast<const uint16_t*>(nw.up_data), up, n_embd, n_ff, n_tok, up_s);
+    else
+        native_mmvq(nw.up_type, nw.up_data, nw.q8_1, up, (int) n_embd, (int) n_ff, n_tok, up_s);
     if (stream2 != nullptr) {
-        native_mmvq(nw.up_type, nw.up_data, nw.q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream2);
         cudaEventRecord((cudaEvent_t) join, (cudaStream_t) stream2);
         cudaStreamWaitEvent(cs, (cudaEvent_t) join, 0);
-    } else {
-        native_mmvq(nw.up_type, nw.up_data, nw.q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
     }
-    native_swiglu_quantize_q8_1(gate, up, nw.q8_1, (int) n_ff, n_tok, stream);
-    native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
+    if (nw.down_type == 30) {
+        const unsigned g_ff = (unsigned) (((int64_t) n_tok * n_ff + THREADS - 1) / THREADS);
+        native_swiglu_kernel<<<g_ff, THREADS, 0, cs>>>(gate, up, gate, (int) (n_tok * n_ff));
+        bf16_gemv_fp32_mmvf_cols(gate, static_cast<const uint16_t*>(nw.down_data), out, n_ff, n_embd, n_tok, stream);
+    } else {
+        native_swiglu_quantize_q8_1(gate, up, nw.q8_1, (int) n_ff, n_tok, stream);
+        native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
+    }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi_rows: ") + cudaGetErrorString(e));
 }
@@ -208,17 +233,25 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const SForm& gat
     const unsigned g_embd = (unsigned) ((n_embd + THREADS - 1) / THREADS);
 
     // gate and up projections, then silu(gate) * up in place in `gate`
-    if (native_gate || native_up)
+    if ((native_gate && native->gate_type != 30) || (native_up && native->up_type != 30))
         native_quantize_q8_1(x_f32, native->q8_1, (int) n_embd, 1, stream);
-    if (native_gate)
-        native_mmvq(native->gate_type, native->gate_data, native->q8_1, gate, (int) n_embd, (int) n_ff, 1, stream);
-    else
+    if (native_gate) {
+        if (native->gate_type == 30)
+            bf16_gemv_fp32_mmvf(x_f32, static_cast<const uint16_t*>(native->gate_data), gate, n_embd, n_ff, stream);
+        else
+            native_mmvq(native->gate_type, native->gate_data, native->q8_1, gate, (int) n_embd, (int) n_ff, 1, stream);
+    } else {
         gemv(gate_form, gate_codes, gate_scales, gate_off, x_q8_0, x_q8k, gate, n_embd, n_ff);
-    if (native_up)
-        native_mmvq(native->up_type, native->up_data, native->q8_1, up, (int) n_embd, (int) n_ff, 1, stream);
-    else
+    }
+    if (native_up) {
+        if (native->up_type == 30)
+            bf16_gemv_fp32_mmvf(x_f32, static_cast<const uint16_t*>(native->up_data), up, n_embd, n_ff, stream);
+        else
+            native_mmvq(native->up_type, native->up_data, native->q8_1, up, (int) n_embd, (int) n_ff, 1, stream);
+    } else {
         gemv(up_form, up_codes, up_scales, up_off, x_q8_0, x_q8k, up, n_embd, n_ff);
-    if (native_projection && native_down && fused_swiglu_q81_enabled()) {
+    }
+    if (native_projection && native_down && native->down_type != 30 && fused_swiglu_q81_enabled()) {
         native_swiglu_quantize_q8_1(gate, up, native->q8_1, (int) n_ff, 1, stream);
         native_mmvq(native->down_type, native->down_data, native->q8_1, out, (int) n_ff, (int) n_embd, 1, stream);
     } else {
@@ -230,8 +263,12 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const SForm& gat
         // down: (n_ff) -> (n_embd), and THE INTERMEDIATE IS QUANTIZED TO THE DOWN WEIGHT'S OWN CONTRACT - which is
         // what `ggml_mul_mat` does for every matmul in the model.
         if (native_down) {
-            native_quantize_q8_1(gate, native->q8_1, (int) n_ff, 1, stream);
-            native_mmvq(native->down_type, native->down_data, native->q8_1, out, (int) n_ff, (int) n_embd, 1, stream);
+            if (native->down_type == 30) {
+                bf16_gemv_fp32_mmvf(gate, static_cast<const uint16_t*>(native->down_data), out, n_ff, n_embd, stream);
+            } else {
+                native_quantize_q8_1(gate, native->q8_1, (int) n_ff, 1, stream);
+                native_mmvq(native->down_type, native->down_data, native->q8_1, out, (int) n_ff, (int) n_embd, 1, stream);
+            }
         } else if (down_form.act_kind == 1) {
             if (n_ff % 256 != 0) {
                 basalt::log::error("basalt", "shared_expert: the down weight wants Q8_K but n_ff %lld is not a multiple "

@@ -39,6 +39,15 @@ void note(cublasStatus_t s, const char* what) {
 // One handle made ahead of time per device, taken by the first Gemm that starts there.
 cublasHandle_t g_prepared[16] = {};
 
+__global__ void f16_to_bf16_kernel(const uint16_t* __restrict__ src, uint16_t* __restrict__ dst, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float f = __half2float(__ushort_as_half(src[i]));
+    uint32_t u = __float_as_uint(f);
+    if ((u & 0x7fffffffu) > 0x7f800000u) dst[i] = (uint16_t) ((u >> 16) | 64u);
+    else dst[i] = (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+
 }  // namespace
 
 bool Gemm::prepare_handle(std::string& err) {
@@ -180,6 +189,19 @@ void Gemm::native_wht128_override(int mode) { gemm_wht128_set_override(mode); }
 
 void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                   int64_t ldy, float beta) {
+    if (T <= 0 || N <= 0) return;
+    if (ggml_type == 30 && scratch_ != nullptr && scratch_elems_ >= K) {
+        if (ldy <= 0) ldy = N;
+        const int64_t t_slice = std::min<int64_t>(T, scratch_elems_ / K);
+        const cudaStream_t cs = (cudaStream_t) stream_;
+        for (int64_t t0 = 0; t0 < T; t0 += t_slice) {
+            const int64_t nt = std::min<int64_t>(t_slice, T - t0);
+            const int64_t ne = nt * K;
+            f16_to_bf16_kernel<<<(unsigned) ((ne + 255) / 256), 256, 0, cs>>>(X + (size_t) t0 * K, scratch_, ne);
+            bf16(scratch_, static_cast<const uint16_t*>(W_blocks), Y + (size_t) t0 * ldy, nt, N, K, ldy, beta);
+        }
+        return;
+    }
     if (gemm_wht128_native(X, ggml_type, W_blocks, Y, T, N, K, ldy, beta, scratch_, scratch_elems_, stream_)) return;
     if (N * K > scratch_elems_) {
         // Too large for the scratch at once: in row slices.

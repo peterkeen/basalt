@@ -42,7 +42,9 @@ int weights(Context& context) {
             basalt::core::NativeDense::plan_bytes(o.native_shards, true, 0, -1, dense_bytes, err) &&
             basalt::core::NativeHead::plan_bytes(o.native_shards, head_bytes, err) &&
             (o.mtp.empty() || o.spec < 2 ||
-             basalt::core::MtpDrafter::plan_bytes(basalt::core::MtpFiles::from(srcs), g, mtp_bytes, err));
+             basalt::core::MtpDrafter::plan_bytes(basalt::core::MtpFiles::from(srcs),
+                                                  basalt::core::MtpDrafter::draft_geometry(basalt::core::MtpFiles::from(srcs), g),
+                                                  mtp_bytes, err));
         if (planned) {
             cuda0_fixed_bytes = pool_bytes + dense_bytes + head_bytes + mtp_bytes +
                                 basalt::core::Verifier::hc8_plan_bytes(

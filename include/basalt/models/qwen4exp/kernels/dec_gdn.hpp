@@ -13,6 +13,8 @@
 
 namespace basalt::kernels {
 
+enum class GdnGate : uint8_t { Sigmoid = 0, Silu = 1 };
+
 constexpr int kDecMaxT = 8;
 
 struct DecRecArgs {
@@ -34,6 +36,7 @@ struct DecRecArgs {
     void* yq = nullptr;              // q8_1 of the output, token t at block t * h_v * S / 32
     int C = 0, n_embd = 0, h_k = 0, h_v = 0;
     float eps = 0.0f;
+    GdnGate gate_act = GdnGate::Sigmoid;
     // Head map (gdn_head_split.hpp): with nk > 0 the launch runs only key heads [k0, k0 + nk) and their value heads,
     // in place in the layer's full state, conv weights, gates and h (strides C, h_v).  qkv and z are then the card's
     // packed rows (qkv stride (2 nk + nv) S, z stride nv S), and y, o and yq are written packed (stride nv S).

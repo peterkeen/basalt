@@ -25,7 +25,7 @@ std::string profile_key(const basalt::core::Json& meta) {
 }
 
 std::vector<std::string> shipped_profiles(const std::string& key) {
-    if (key != "qwen4exp-48x512") return {};
+    if (key != "qwen4exp-48x512" && key != "qwen4exp-40x256") return {};
     return {key + ".prof"};
 }
 

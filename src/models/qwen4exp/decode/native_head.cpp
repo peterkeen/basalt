@@ -4,6 +4,7 @@
 #include "basalt/core/direct_upload.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/kernels/q6k_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
@@ -130,6 +131,8 @@ bool NativeHead::run(const float* mixed, float* logits, void* stream, std::strin
     try {
         if (type_ == 13) {
             basalt::kernels::native_q5_k_f32(weights_, mixed, scratch_, logits, n_in_, n_out_, 1, stream);
+        } else if (type_ == 30) {
+            basalt::kernels::bf16_gemv_fp32_mmvf(mixed, static_cast<const uint16_t*>(weights_), logits, n_in_, n_out_, stream);
         } else if (planes_) {
             basalt::kernels::native_quantize_q8_1(mixed, scratch_, n_in_, 1, stream);
             basalt::kernels::q80p_mmvq(weights_, scratch_, logits, n_in_, n_out_, 1, stream);
