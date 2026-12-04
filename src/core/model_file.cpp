@@ -432,6 +432,19 @@ void model_sources(const ModelFile& m, ModelSources& s) {
     s.mtp_dense_index = m.range("mtp/dense.index");
     s.mtp_experts = m.range("mtp/experts");
     s.mtp_draft_vocab = m.range("mtp/draft_vocab");
+    s.mtp_expert_gu_type = 42;
+    s.mtp_expert_up_type = 42;
+    s.mtp_expert_d_type = 42;
+    if (const Json* mtp = m.meta().get("mtp"); mtp != nullptr && mtp->is_object()) {
+        if (const Json* gu = mtp->get("expert_gu_type"); gu != nullptr && gu->is_number())
+            s.mtp_expert_gu_type = (int) gu->i64();
+        if (const Json* up = mtp->get("expert_up_type"); up != nullptr && up->is_number())
+            s.mtp_expert_up_type = (int) up->i64();
+        else
+            s.mtp_expert_up_type = s.mtp_expert_gu_type;
+        if (const Json* d = mtp->get("expert_d_type"); d != nullptr && d->is_number())
+            s.mtp_expert_d_type = (int) d->i64();
+    }
     s.vision = m.range("vision/mmproj");
     s.model_path = m.path();
 }

@@ -107,6 +107,9 @@ struct IQ4NLBlock {
     half d;
     uint8_t qs[16];
 };
+struct BF16Block {
+    uint16_t qs[32];
+};
 struct alignas(4) MXFP8Block {
     uint8_t e[4];
     uint8_t qs[128];
@@ -132,6 +135,7 @@ static_assert(sizeof(Q50Block) == 22 && alignof(Q50Block) == 2 &&
               offsetof(Q50Block, qh) == 2 && offsetof(Q50Block, qs) == 6);
 static_assert(sizeof(Q80Block) == 34 && alignof(Q80Block) == 2 && offsetof(Q80Block, qs) == 2);
 static_assert(sizeof(IQ4NLBlock) == 18 && alignof(IQ4NLBlock) == 2 && offsetof(IQ4NLBlock, qs) == 2);
+static_assert(sizeof(BF16Block) == 64 && alignof(BF16Block) == 2);
 
 __device__ __forceinline__ float warp_sum(float x) {
 #pragma unroll
@@ -813,6 +817,23 @@ __device__ __forceinline__ float small_q8_dot(const IQ4NLBlock* __restrict__ w,
     }
     const float d = __half2float(w->d) * __low2float(x->ds);
     return d * sumi;
+}
+
+__device__ __forceinline__ float small_q8_dot(const BF16Block* __restrict__ w,
+                                             const Q81Block* __restrict__ x, int iqs) {
+    float sumf = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int idx = iqs + i;
+        const uint32_t w01 = reinterpret_cast<const uint32_t*>(w->qs)[2 * idx];
+        const uint32_t w23 = reinterpret_cast<const uint32_t*>(w->qs)[2 * idx + 1];
+        const int u = reinterpret_cast<const int*>(x->qs)[idx];
+        sumf = fmaf(f32_from_bf16(uint16_t(w01)), float(int8_t(u)), sumf);
+        sumf = fmaf(f32_from_bf16(uint16_t(w01 >> 16)), float(int8_t(u >> 8)), sumf);
+        sumf = fmaf(f32_from_bf16(uint16_t(w23)), float(int8_t(u >> 16)), sumf);
+        sumf = fmaf(f32_from_bf16(uint16_t(w23 >> 16)), float(int8_t(u >> 24)), sumf);
+    }
+    return __low2float(x->ds) * sumf;
 }
 
 // QI=4 for Q4_0/Q5_0/IQ4_NL and QI=8 for Q8_0. With VDR=2 this preserves
@@ -2059,6 +2080,11 @@ void native_iq4_nl_mmvq(const void* weights, const void* x_q8_1, float* y,
     small_mmvq<IQ4NLBlock, 4>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
 }
 
+void native_bf16_mmvq(const void* weights, const void* x_q8_1, float* y,
+                      int n_in, int n_out, int ncols, void* stream) {
+    small_mmvq<BF16Block, 8>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
+}
+
 void native_mxfp8_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream) {
     validate_shape(n_in, ncols, 128);
@@ -2091,8 +2117,8 @@ void native_mxfp8_mmvq(const void* weights, const void* x_q8_1, float* y,
 bool native_mmvq_supported(int ggml_type) noexcept {
     return ggml_type == 2 || ggml_type == 6 || ggml_type == 7 || ggml_type == 8 || ggml_type == 11 ||
            ggml_type == 12 || ggml_type == 13 || ggml_type == 14 || ggml_type == 20 ||
-           ggml_type == 23 || ggml_type == 42 || ggml_type == 46 || ggml_type == 16 || ggml_type == 17 ||
-           ggml_type == 18 || ggml_type == 21 || ggml_type == 22 || ggml_type == 29;
+           ggml_type == 23 || ggml_type == 30 || ggml_type == 42 || ggml_type == 46 || ggml_type == 16 ||
+           ggml_type == 17 || ggml_type == 18 || ggml_type == 21 || ggml_type == 22 || ggml_type == 29;
 }
 
 std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
@@ -2103,6 +2129,7 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
     case 7: block_elems = 32; block_bytes = 24; break;
     case 8: block_elems = 32; block_bytes = 34; break;
     case 20: block_elems = 32; block_bytes = 18; break;
+    case 30: block_elems = 32; block_bytes = 64; break;
     case 11: block_elems = 256; block_bytes = 110; break;
     case 12: block_elems = 256; block_bytes = 144; break;
     case 13: block_elems = 256; block_bytes = 176; break;
@@ -2131,6 +2158,7 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     case 7: iq_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 8: native_q8_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 20: native_iq4_nl_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+    case 30: native_bf16_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 11: native_q3_k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 12: native_q4_k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 13: native_q5_k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
