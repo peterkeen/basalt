@@ -30,10 +30,11 @@ constexpr int AB = 80;   // activation bytes per 64 values: 64 codes, {d0, d1}, 
 
 constexpr int T_IQ2_XXS = GGML_TYPE_IQ2_XXS, T_IQ2_XS = GGML_TYPE_IQ2_XS, T_IQ2_S = GGML_TYPE_IQ2_S,
               T_IQ3_XXS = GGML_TYPE_IQ3_XXS, T_IQ3_S = GGML_TYPE_IQ3_S, T_IQ4_XS = GGML_TYPE_IQ4_XS,
-              T_IQ4_NL = GGML_TYPE_IQ4_NL, T_Q2_0 = GGML_TYPE_Q2_0;
+              T_IQ4_NL = GGML_TYPE_IQ4_NL, T_Q2_0 = GGML_TYPE_Q2_0, T_Q8_0 = GGML_TYPE_Q8_0;
 static_assert(sizeof(block_iq2_xxs) == 66 && sizeof(block_iq2_xs) == 74 && sizeof(block_iq2_s) == 82 &&
               sizeof(block_iq3_xxs) == 98 && sizeof(block_iq3_s) == 110 && sizeof(block_iq4_xs) == 136 &&
-              sizeof(block_iq4_nl) == 18 && sizeof(block_q2_0) == 18, "the block layouts the native kernels decode");
+              sizeof(block_iq4_nl) == 18 && sizeof(block_q2_0) == 18 && sizeof(block_q8_0) == 34,
+              "the block layouts the native kernels decode");
 
 size_t tiles_at(int n_expert) { return ((size_t) (4 * n_expert + 2) * 4 + 15) / 16 * 16; }
 Tables tables(void* scratch, int n_expert) {
@@ -99,7 +100,8 @@ const DevInfo& dev_info() {
         setup_v2_spec(v2_spec_iq2s(), occ) && setup_v2_spec(v2_spec_iq3xxs(), occ) &&
         setup_v2_spec(v2_spec_iq3s(), occ) && setup_v2_spec(v2_spec_iq4xs(), occ) &&
         setup_v2_spec(v2_spec_mix_iq2s_iq2xxs(), occ) &&
-        setup_v2_spec(v2_spec_q2_0(), occ) && setup_v2_spec(v2_spec_iq4nl(), occ)) {
+        setup_v2_spec(v2_spec_q2_0(), occ) && setup_v2_spec(v2_spec_iq4nl(), occ) &&
+        setup_v2_spec(v2_spec_q8_0_gu_2048(), occ) && setup_v2_spec(v2_spec_q8_0_d_512(), occ)) {
         d.ok = true;
         d.occ = occ;
     }
@@ -143,7 +145,10 @@ void launch_v2(const V2Spec& sp, unsigned grid, Batch b, NativeGeom g, Tables tb
 
 }  // namespace
 
-bool native_supported(int gu_type, int d_type, int up_type) {
+bool native_supported(int gu_type, int d_type, int up_type, int64_t n_embd, int64_t n_ff) {
+    if (n_embd == 2048 && n_ff == 512)
+        return requested() && gu_type == T_Q8_0 && d_type == T_Q8_0 && (up_type < 0 || up_type == T_Q8_0) && dev_info().ok;
+    if (n_embd != 2560 || n_ff != 640) return false;
     if (up_type >= 0 && up_type != gu_type)
         return requested() && mix_covered(gu_type, up_type) && d_covered(d_type) && dev_info().ok;
     return requested() && gu_covered(gu_type) && d_covered(d_type) && dev_info().ok;
@@ -166,9 +171,12 @@ void experts_native(const Batch& b, const NativeGeom& g_in, int n_expert, int64_
         g.up_row = g.gu_row;
     }
     const bool mix = g.up_type != g.gu_type;
-    if (!d.ok || !(mix ? mix_covered(g.gu_type, g.up_type) : gu_covered(g.gu_type)) || !d_covered(g.d_type)) {
-        basalt::log::error("basalt", "prefill fused experts (native): types %d / %d / %d are not covered here", g.gu_type,
-                           g.up_type, g.d_type);
+    const bool a3b_q8 = g.n_embd == 2048 && g.n_ff == 512 && !mix && g.gu_type == T_Q8_0 && g.d_type == T_Q8_0;
+    const bool flash_ok = g.n_embd == 2560 && g.n_ff == 640 &&
+                          (mix ? mix_covered(g.gu_type, g.up_type) : gu_covered(g.gu_type)) && d_covered(g.d_type);
+    if (!d.ok || (!a3b_q8 && !flash_ok)) {
+        basalt::log::error("basalt", "prefill fused experts (native): types %d / %d / %d (%lld x %lld) are not covered here",
+                           g.gu_type, g.up_type, g.d_type, (long long) g.n_embd, (long long) g.n_ff);
         std::exit(1);
     }
     const cudaStream_t s = (cudaStream_t) stream;
@@ -176,8 +184,8 @@ void experts_native(const Batch& b, const NativeGeom& g_in, int n_expert, int64_
     const int64_t tiles = (n + kTileRows - 1) / kTileRows + (b.e1 - b.e0);
     int* ctr = v2_counters(scratch, n, n_expert);
     ck(cudaMemsetAsync(ctr, 0, 2 * sizeof(int), s), "v2 counters");
-    const V2Spec sp_gu = pick_v2_gu(g.gu_type, g.up_type);
-    const V2Spec sp_d = pick_v2_d(g.d_type);
+    const V2Spec sp_gu = a3b_q8 ? v2_spec_q8_0_gu_2048() : pick_v2_gu(g.gu_type, g.up_type);
+    const V2Spec sp_d = a3b_q8 ? v2_spec_q8_0_d_512() : pick_v2_d(g.d_type);
     const unsigned gr_gu = (unsigned) std::min<int64_t>(tiles * sp_gu.nfb, (int64_t) d.sms * d.occ);
     const unsigned gr_d = (unsigned) std::min<int64_t>(tiles * sp_d.nfb, (int64_t) d.sms * d.occ);
     launch_v2(sp_gu, gr_gu, b, g, tb, xa, src, ha, nullptr, ctr, s);

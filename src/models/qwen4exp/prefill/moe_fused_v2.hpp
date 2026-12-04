@@ -29,5 +29,7 @@ V2Spec v2_spec_iq4xs();
 V2Spec v2_spec_mix_iq2s_iq2xxs();
 V2Spec v2_spec_q2_0();
 V2Spec v2_spec_iq4nl();
+V2Spec v2_spec_q8_0_gu_2048();
+V2Spec v2_spec_q8_0_d_512();
 
 }  // namespace basalt::prefill::fused
