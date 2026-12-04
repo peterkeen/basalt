@@ -1598,6 +1598,7 @@ __global__ void __launch_bounds__(256) native_gu_multi_kernel(const unsigned lon
                                                               const int32_t* __restrict__ ent_tok,
                                                               const block_q8_1* __restrict__ xq, NativeExpertLayout L,
                                                               float* __restrict__ gate, float* __restrict__ up) {
+    pdl_launch_dependents();
     const int ng = *n_groups;
     if (blockIdx.y >= ng) return;
     __shared__ alignas(16) uint32_t s_grid_buf[IqGridWords<TG, STAGE_GRID>::value];
@@ -2408,37 +2409,75 @@ __global__ void __launch_bounds__(256) native_down_sub8_kernel(const unsigned lo
         pdl_launch_dependents();
     }
     const int r = blockIdx.x * kDownSub8Rows + (threadIdx.x >> 3), t = threadIdx.x & 7;
-    if (r >= L.n_embd) return;   // whole 8-lane groups leave together: the shuffles stay within the group
+    const bool valid_r = (r < L.n_embd);
     const int K = (int) (L.n_ff / Fmt<TD>::qk) * Fmt<TD>::ipb, hb = (int) (L.n_ff / 32);
-    const size_t w_off = L.down_off + (size_t) r * L.d_row;
+    const size_t w_off = L.down_off + (size_t) (valid_r ? r : 0) * L.d_row;
+    __shared__ uint32_t s_hq_buf[GRP_NC * 20 * 9];
     for (int g = blockIdx.y; g < ng; g += gridDim.y) {
         const uint8_t* wr = (const uint8_t*) grp_ptr[g] + w_off;
         const int e0 = grp_start[g], e1 = grp_start[g + 1];
         [[maybe_unused]] const float sc = expert_out_scale<TD>(grp_ptr[g], L, 2);
-        for (int e = e0; e < e1; e += GRP_NC) {
-            const int n = min(GRP_NC, e1 - e);
-            if (n == 1) {
-                const int off1[1] = { e * hb };
-                float s1[1];
-                row_dot_sub8<TD, 1, true>(wr, hq, off1, 1, K, t, s1);
-                tail_scale<TD>(s1, sc);
-                if (t == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = s1[0];
-            } else if (n == 2) {
-                const int off2[2] = { e * hb, (e + 1) * hb };
-                float s2[2];
-                row_dot_sub8<TD, 2, true>(wr, hq, off2, 2, K, t, s2);
-                tail_scale<TD>(s2, sc);
-                if (t < 2) out[(size_t) ent_dst[e + t] * L.n_embd + r] = t == 0 ? s2[0] : s2[1];
-            } else {
-                int off[GRP_NC];
+        if (hb <= 20) {
+            const block_q8_1* s_hq = reinterpret_cast<const block_q8_1*>(s_hq_buf);
+            for (int e = e0; e < e1; e += GRP_NC) {
+                const int n = min(GRP_NC, e1 - e);
+                const uint32_t* src = reinterpret_cast<const uint32_t*>(hq + (size_t) e * hb);
+                const int words = n * (hb * 9);
+                __syncthreads();
+                for (int i = threadIdx.x; i < words; i += 256) s_hq_buf[i] = src[i];
+                __syncthreads();
+                if (valid_r) {
+                    if (n == 1) {
+                        const int off1[1] = { 0 };
+                        float s1[1];
+                        row_dot_sub8<TD, 1, true>(wr, s_hq, off1, 1, K, t, s1);
+                        tail_scale<TD>(s1, sc);
+                        if (t == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = s1[0];
+                    } else if (n == 2) {
+                        const int off2[2] = { 0, hb };
+                        float s2[2];
+                        row_dot_sub8<TD, 2, true>(wr, s_hq, off2, 2, K, t, s2);
+                        tail_scale<TD>(s2, sc);
+                        if (t < 2) out[(size_t) ent_dst[e + t] * L.n_embd + r] = t == 0 ? s2[0] : s2[1];
+                    } else {
+                        int off[GRP_NC];
 #pragma unroll
-                for (int c = 0; c < GRP_NC; ++c) off[c] = (e + min(c, n - 1)) * hb;
-                float s[GRP_NC];
-                row_dot_sub8<TD, GRP_NC>(wr, hq, off, n, K, t, s);
-                tail_scale<TD>(s, sc);
+                        for (int c = 0; c < GRP_NC; ++c) off[c] = min(c, n - 1) * hb;
+                        float s[GRP_NC];
+                        row_dot_sub8<TD, GRP_NC>(wr, s_hq, off, n, K, t, s);
+                        tail_scale<TD>(s, sc);
 #pragma unroll
-                for (int c = 0; c < GRP_NC; ++c)
-                    if (c < n && t == c) out[(size_t) ent_dst[e + c] * L.n_embd + r] = s[c];
+                        for (int c = 0; c < GRP_NC; ++c)
+                            if (c < n && t == c) out[(size_t) ent_dst[e + c] * L.n_embd + r] = s[c];
+                    }
+                }
+            }
+        } else if (valid_r) {
+            for (int e = e0; e < e1; e += GRP_NC) {
+                const int n = min(GRP_NC, e1 - e);
+                if (n == 1) {
+                    const int off1[1] = { e * hb };
+                    float s1[1];
+                    row_dot_sub8<TD, 1, true>(wr, hq, off1, 1, K, t, s1);
+                    tail_scale<TD>(s1, sc);
+                    if (t == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = s1[0];
+                } else if (n == 2) {
+                    const int off2[2] = { e * hb, (e + 1) * hb };
+                    float s2[2];
+                    row_dot_sub8<TD, 2, true>(wr, hq, off2, 2, K, t, s2);
+                    tail_scale<TD>(s2, sc);
+                    if (t < 2) out[(size_t) ent_dst[e + t] * L.n_embd + r] = t == 0 ? s2[0] : s2[1];
+                } else {
+                    int off[GRP_NC];
+#pragma unroll
+                    for (int c = 0; c < GRP_NC; ++c) off[c] = (e + min(c, n - 1)) * hb;
+                    float s[GRP_NC];
+                    row_dot_sub8<TD, GRP_NC>(wr, hq, off, n, K, t, s);
+                    tail_scale<TD>(s, sc);
+#pragma unroll
+                    for (int c = 0; c < GRP_NC; ++c)
+                        if (c < n && t == c) out[(size_t) ent_dst[e + c] * L.n_embd + r] = s[c];
+                }
             }
         }
     }
@@ -3038,6 +3077,7 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
 template<int TD>
 bool down_sub8(const NativeExpertLayout& L) {
     if constexpr (kDown40<TD> || TD == 42) return false;
+    else if constexpr (TD == 8) return L.n_ff % 32 == 0 && (L.n_ff == 512 || L.n_ff == 640);
     else return L.n_ff % Fmt<TD>::qk == 0 && (L.n_ff / Fmt<TD>::qk) * Fmt<TD>::ipb == kDownSub8Calls;
 }
 
