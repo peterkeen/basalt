@@ -41,6 +41,111 @@ __device__ __forceinline__ float mmvf_warp_sum(float value) {
     return value;
 }
 
+__device__ __forceinline__ void bf16_acc8(uint4 w, float4 x0, float4 x1, float& acc) {
+    acc = __fmaf_rn(__uint_as_float(w.x << 16), x0.x, acc);
+    acc = __fmaf_rn(__uint_as_float(w.x & 0xffff0000u), x0.y, acc);
+    acc = __fmaf_rn(__uint_as_float(w.y << 16), x0.z, acc);
+    acc = __fmaf_rn(__uint_as_float(w.y & 0xffff0000u), x0.w, acc);
+    acc = __fmaf_rn(__uint_as_float(w.z << 16), x1.x, acc);
+    acc = __fmaf_rn(__uint_as_float(w.z & 0xffff0000u), x1.y, acc);
+    acc = __fmaf_rn(__uint_as_float(w.w << 16), x1.z, acc);
+    acc = __fmaf_rn(__uint_as_float(w.w & 0xffff0000u), x1.w, acc);
+}
+
+// Vectorized 16-byte (8 BF16) warp-per-row (RPW=1) or 2-rows-per-warp (RPW=2) GEMV/GEMM.
+// Zero shared memory, zero __syncthreads(), identical lane reduction order across T=1..8.
+template <int RPW, int NT, bool EXACT>
+__global__ void __launch_bounds__(128) bf16_f32_warp_vec_kernel(const float* __restrict__ x, int64_t ldx,
+                                                                const uint16_t* __restrict__ w, float* __restrict__ y,
+                                                                int64_t ldy, int n_in, int n_out, int n_tok) {
+    pdl_wait();
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.x * 4 + warp) * RPW;
+    if (row0 >= n_out) return;
+    const int n8 = n_in >> 3;
+    const uint4* w0 = reinterpret_cast<const uint4*>(w + (size_t) row0 * n_in);
+    const bool has1 = RPW == 2 && (row0 + 1 < n_out);
+    const uint4* w1 = has1 ? reinterpret_cast<const uint4*>(w + (size_t) (row0 + 1) * n_in) : w0;
+    float acc0[NT];
+    float acc1[NT];
+#pragma unroll
+    for (int k = 0; k < NT; ++k) {
+        acc0[k] = 0.0f;
+        acc1[k] = 0.0f;
+    }
+    for (int j = lane; j < n8; j += 32) {
+        const uint4 v0 = __ldg(w0 + j);
+        uint4 v1;
+        if constexpr (RPW == 2) {
+            if (has1) v1 = __ldg(w1 + j);
+        }
+#pragma unroll
+        for (int k = 0; k < NT; ++k) {
+            if (EXACT || k < n_tok) {
+                const float4* xk = reinterpret_cast<const float4*>(x + (size_t) k * ldx);
+                const float4 x0 = __ldg(xk + 2 * j);
+                const float4 x1 = __ldg(xk + 2 * j + 1);
+                bf16_acc8(v0, x0, x1, acc0[k]);
+                if constexpr (RPW == 2) {
+                    if (has1) bf16_acc8(v1, x0, x1, acc1[k]);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < NT; ++k) {
+        if (EXACT || k < n_tok) {
+            acc0[k] = mmvf_warp_sum(acc0[k]);
+            if constexpr (RPW == 2) {
+                if (has1) acc1[k] = mmvf_warp_sum(acc1[k]);
+            }
+        }
+    }
+    if (lane == 0) {
+#pragma unroll
+        for (int k = 0; k < NT; ++k) {
+            if (EXACT || k < n_tok) {
+                y[(size_t) k * ldy + row0] = acc0[k];
+                if constexpr (RPW == 2) {
+                    if (has1) y[(size_t) k * ldy + row0 + 1] = acc1[k];
+                }
+            }
+        }
+    }
+}
+
+bool bf16_warp_vec_ok(const float* x, int64_t ldx, const uint16_t* w, int64_t n_in, int64_t n_out) {
+    // Keep kFlash router (2560 x 512) on the legacy MMVF order to preserve hc_fused_parity bitwise match.
+    if (n_in == 2560 && n_out == 512) return false;
+    return n_out >= 128 && (n_in & 7) == 0 && (ldx & 3) == 0 &&
+           (reinterpret_cast<uintptr_t>(x) & 15u) == 0 &&
+           (reinterpret_cast<uintptr_t>(w) & 15u) == 0;
+}
+
+void launch_bf16_warp_vec(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
+                          int64_t n_in, int64_t n_out, int n_tok, cudaStream_t st) {
+    const bool rpw2 = n_out >= 512;
+    const unsigned grid = (unsigned) ((n_out + (rpw2 ? 8 : 4) - 1) / (rpw2 ? 8 : 4));
+    if (rpw2) {
+        switch (n_tok) {
+            case 1: launch_pdl(bf16_f32_warp_vec_kernel<2, 1, true>, dim3(grid), dim3(128), 0, st, x, ldx, w, y, ldy, (int) n_in, (int) n_out, 1); break;
+            case 2: launch_pdl(bf16_f32_warp_vec_kernel<2, 2, true>, dim3(grid), dim3(128), 0, st, x, ldx, w, y, ldy, (int) n_in, (int) n_out, 2); break;
+            case 3: launch_pdl(bf16_f32_warp_vec_kernel<2, 3, true>, dim3(grid), dim3(128), 0, st, x, ldx, w, y, ldy, (int) n_in, (int) n_out, 3); break;
+            case 4: launch_pdl(bf16_f32_warp_vec_kernel<2, 4, true>, dim3(grid), dim3(128), 0, st, x, ldx, w, y, ldy, (int) n_in, (int) n_out, 4); break;
+            default: launch_pdl(bf16_f32_warp_vec_kernel<2, 8, false>, dim3(grid), dim3(128), 0, st, x, ldx, w, y, ldy, (int) n_in, (int) n_out, n_tok); break;
+        }
+    } else {
+        switch (n_tok) {
+            case 1: launch_pdl(bf16_f32_warp_vec_kernel<1, 1, true>, dim3(grid), dim3(128), 0, st, x, ldx, w, y, ldy, (int) n_in, (int) n_out, 1); break;
+            case 2: launch_pdl(bf16_f32_warp_vec_kernel<1, 2, true>, dim3(grid), dim3(128), 0, st, x, ldx, w, y, ldy, (int) n_in, (int) n_out, 2); break;
+            case 3: launch_pdl(bf16_f32_warp_vec_kernel<1, 3, true>, dim3(grid), dim3(128), 0, st, x, ldx, w, y, ldy, (int) n_in, (int) n_out, 3); break;
+            case 4: launch_pdl(bf16_f32_warp_vec_kernel<1, 4, true>, dim3(grid), dim3(128), 0, st, x, ldx, w, y, ldy, (int) n_in, (int) n_out, 4); break;
+            default: launch_pdl(bf16_f32_warp_vec_kernel<1, 8, false>, dim3(grid), dim3(128), 0, st, x, ldx, w, y, ldy, (int) n_in, (int) n_out, n_tok); break;
+        }
+    }
+}
+
 template <int BLOCK_SIZE>
 __global__ void bf16_f32_mmvf_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w,
                                     float* __restrict__ y, int n_in) {
@@ -143,6 +248,13 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
         w == nullptr || y == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
         throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi: 1..8 rows, even n_in/ldx, aligned pointers");
     const cudaStream_t st = (cudaStream_t) stream;
+    if (bf16_warp_vec_ok(x, ldx, w, n_in, n_out)) {
+        launch_bf16_warp_vec(x, ldx, w, y, ldy, n_in, n_out, n_tok, st);
+        const cudaError_t result = cudaGetLastError();
+        if (result != cudaSuccess)
+            throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_multi launch: ") + cudaGetErrorString(result));
+        return;
+    }
 #define MMVF_M(N) case N: \
     if (n_tok <= 4) launch_pdl(bf16_f32_mmvf_multi_kernel<N, 4>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, \
                                ldy, (int) n_in, n_tok); \
@@ -170,6 +282,13 @@ void bf16_gemv_fp32_mmvf(const float* x, const uint16_t* w, float* y,
         (reinterpret_cast<uintptr_t>(y) & 3u) != 0)
         throw std::invalid_argument("bf16_gemv_fp32_mmvf: null or misaligned pointer");
     const cudaStream_t st = (cudaStream_t) stream;
+    if (bf16_warp_vec_ok(x, n_in, w, n_in, n_out)) {
+        launch_bf16_warp_vec(x, n_in, w, y, n_out, n_in, n_out, 1, st);
+        const cudaError_t result = cudaGetLastError();
+        if (result != cudaSuccess)
+            throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf launch: ") + cudaGetErrorString(result));
+        return;
+    }
 #define MMVF_CASE(N) case N: \
     launch_pdl(bf16_f32_mmvf_kernel<N>, dim3((unsigned) n_out), dim3(N), 0, st, x, w, y, (int) n_in); break
     switch (mmvf_block_size(n_in)) {

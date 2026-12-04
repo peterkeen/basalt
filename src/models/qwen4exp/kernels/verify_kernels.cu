@@ -1041,6 +1041,97 @@ void dense_steps(const int32_t* cells, int n, int32_t* steps, void* stream) {
 }
 
 namespace {
+__device__ __forceinline__ void mtp_bf16_acc8(uint4 w, float4 x0, float4 x1, float& acc) {
+    acc = __fmaf_rn(__uint_as_float(w.x << 16), x0.x, acc);
+    acc = __fmaf_rn(__uint_as_float(w.x & 0xffff0000u), x0.y, acc);
+    acc = __fmaf_rn(__uint_as_float(w.y << 16), x0.z, acc);
+    acc = __fmaf_rn(__uint_as_float(w.y & 0xffff0000u), x0.w, acc);
+    acc = __fmaf_rn(__uint_as_float(w.z << 16), x1.x, acc);
+    acc = __fmaf_rn(__uint_as_float(w.z & 0xffff0000u), x1.y, acc);
+    acc = __fmaf_rn(__uint_as_float(w.w << 16), x1.z, acc);
+    acc = __fmaf_rn(__uint_as_float(w.w & 0xffff0000u), x1.w, acc);
+}
+
+__global__ void __launch_bounds__(128) mtp_bf16_experts_gu_vec_kernel(const uint16_t* __restrict__ experts,
+                                                                      const int32_t* __restrict__ ids,
+                                                                      const float* __restrict__ x,
+                                                                      float* __restrict__ gate_up,
+                                                                      int k_per_tok, int n_embd, int n_ff) {
+    const int e = (int) blockIdx.y;
+    const int r = (int) blockIdx.x * 4 + (int) (threadIdx.x >> 5);
+    const int lane = (int) (threadIdx.x & 31);
+    if (r >= n_ff) return;
+    const int32_t eid = ids[e];
+    if (eid < 0) {
+        if (lane == 0) gate_up[(size_t) e * n_ff + r] = 0.0f;
+        return;
+    }
+    const size_t stride = (size_t) 3 * n_embd * n_ff;
+    const uint4* wg = reinterpret_cast<const uint4*>(experts + (size_t) eid * stride + (size_t) r * n_embd);
+    const uint4* wu = reinterpret_cast<const uint4*>(experts + (size_t) eid * stride + (size_t) (n_ff + r) * n_embd);
+    const float4* xt = reinterpret_cast<const float4*>(x + (size_t) (e / k_per_tok) * n_embd);
+    const int n8 = n_embd >> 3;
+    float acc_g = 0.0f, acc_u = 0.0f;
+    for (int j = lane; j < n8; j += 32) {
+        const uint4 gv = __ldg(wg + j);
+        const uint4 uv = __ldg(wu + j);
+        const float4 x0 = __ldg(xt + 2 * j);
+        const float4 x1 = __ldg(xt + 2 * j + 1);
+        mtp_bf16_acc8(gv, x0, x1, acc_g);
+        mtp_bf16_acc8(uv, x0, x1, acc_u);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        acc_g += __shfl_xor_sync(0xffffffffu, acc_g, off);
+        acc_u += __shfl_xor_sync(0xffffffffu, acc_u, off);
+    }
+    if (lane == 0) gate_up[(size_t) e * n_ff + r] = __fdividef(acc_g, 1.0f + __expf(-acc_g)) * acc_u;
+}
+
+__global__ void __launch_bounds__(128) mtp_bf16_experts_down_vec_kernel(const uint16_t* __restrict__ experts,
+                                                                        const int32_t* __restrict__ ids,
+                                                                        const float* __restrict__ gate_up,
+                                                                        float* __restrict__ parts,
+                                                                        int n_embd, int n_ff) {
+    const int e = (int) blockIdx.y;
+    const int c0 = ((int) blockIdx.x * 4 + (int) (threadIdx.x >> 5)) * 2;
+    const int lane = (int) (threadIdx.x & 31);
+    if (c0 >= n_embd) return;
+    const int32_t eid = ids[e];
+    const bool has1 = (c0 + 1) < n_embd;
+    if (eid < 0) {
+        if (lane == 0) {
+            parts[(size_t) e * n_embd + c0] = 0.0f;
+            if (has1) parts[(size_t) e * n_embd + c0 + 1] = 0.0f;
+        }
+        return;
+    }
+    const size_t stride = (size_t) 3 * n_embd * n_ff;
+    const uint16_t* base = experts + (size_t) eid * stride + (size_t) 2 * n_ff * n_embd;
+    const uint4* wd0 = reinterpret_cast<const uint4*>(base + (size_t) c0 * n_ff);
+    const uint4* wd1 = has1 ? reinterpret_cast<const uint4*>(base + (size_t) (c0 + 1) * n_ff) : wd0;
+    const float4* gu = reinterpret_cast<const float4*>(gate_up + (size_t) e * n_ff);
+    const int n8 = n_ff >> 3;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (int j = lane; j < n8; j += 32) {
+        const uint4 d0 = __ldg(wd0 + j);
+        const uint4 d1 = has1 ? __ldg(wd1 + j) : d0;
+        const float4 g0 = __ldg(gu + 2 * j);
+        const float4 g1 = __ldg(gu + 2 * j + 1);
+        mtp_bf16_acc8(d0, g0, g1, acc0);
+        if (has1) mtp_bf16_acc8(d1, g0, g1, acc1);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        acc0 += __shfl_xor_sync(0xffffffffu, acc0, off);
+        if (has1) acc1 += __shfl_xor_sync(0xffffffffu, acc1, off);
+    }
+    if (lane == 0) {
+        parts[(size_t) e * n_embd + c0] = acc0;
+        if (has1) parts[(size_t) e * n_embd + c0 + 1] = acc1;
+    }
+}
+
 __global__ void __launch_bounds__(128) mtp_bf16_experts_gu_kernel(const uint16_t* __restrict__ experts,
                                                                   const int32_t* __restrict__ ids,
                                                                   const float* __restrict__ x,
@@ -1115,10 +1206,21 @@ void mtp_bf16_experts(const uint16_t* experts, const int32_t* ids, const float* 
         std::exit(1);
     }
     const cudaStream_t cs = (cudaStream_t) stream;
-    mtp_bf16_experts_gu_kernel<<<dim3((unsigned) ((n_ff + 3) / 4), (unsigned) entries), 128, 0, cs>>>(
-        experts, ids, x, gate_up_scratch, k_per_tok, n_embd, n_ff);
-    mtp_bf16_experts_down_kernel<<<dim3((unsigned) ((n_embd + 3) / 4), (unsigned) entries), 128, 0, cs>>>(
-        experts, ids, gate_up_scratch, parts_out, n_embd, n_ff);
+    const bool vec_ok = (n_embd & 7) == 0 && (n_ff & 7) == 0 &&
+                        (reinterpret_cast<uintptr_t>(experts) & 15u) == 0 &&
+                        (reinterpret_cast<uintptr_t>(x) & 15u) == 0 &&
+                        (reinterpret_cast<uintptr_t>(gate_up_scratch) & 15u) == 0;
+    if (vec_ok) {
+        mtp_bf16_experts_gu_vec_kernel<<<dim3((unsigned) ((n_ff + 3) / 4), (unsigned) entries), 128, 0, cs>>>(
+            experts, ids, x, gate_up_scratch, k_per_tok, n_embd, n_ff);
+        mtp_bf16_experts_down_vec_kernel<<<dim3((unsigned) ((n_embd + 7) / 8), (unsigned) entries), 128, 0, cs>>>(
+            experts, ids, gate_up_scratch, parts_out, n_embd, n_ff);
+    } else {
+        mtp_bf16_experts_gu_kernel<<<dim3((unsigned) ((n_ff + 3) / 4), (unsigned) entries), 128, 0, cs>>>(
+            experts, ids, x, gate_up_scratch, k_per_tok, n_embd, n_ff);
+        mtp_bf16_experts_down_kernel<<<dim3((unsigned) ((n_embd + 3) / 4), (unsigned) entries), 128, 0, cs>>>(
+            experts, ids, gate_up_scratch, parts_out, n_embd, n_ff);
+    }
     check("mtp_bf16_experts");
 }
 
