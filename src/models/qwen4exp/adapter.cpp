@@ -46,6 +46,10 @@ public:
     model::TokenizerSpec tokenizer_spec() const override { return {"tokenizer.ggml.tokens", "qwen"}; }
 
     PreTokenizer pretokenizer() const override { return {"qwen35", tokenizer::pretok_qwen35}; }
+    // Qwen4 packs name `qwen4`: Qwen3.5's split, tiktoken-encoded (a piece that is a vocabulary entry is that token)
+    std::vector<PreTokenizer> pretokenizers() const override {
+        return {pretokenizer(), {"qwen4", tokenizer::pretok_qwen35, true}};
+    }
 
     model::TokenNames token_names() const override {
         return {{"<|endoftext|>", "<|im_end|>"}, "<|im_start|>", "<|image_pad|>", "<|video_pad|>"};

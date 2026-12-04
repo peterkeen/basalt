@@ -61,12 +61,13 @@ class Dialect:
         raise NotImplementedError
 
 
-def dialect_for(arch: str | None) -> Dialect:
-    """The dialect of a model file's architecture; None (no file: the mock engine) is the plain chat-template one."""
+def dialect_for(arch: str | None, template: str | None = None) -> Dialect:
+    """The dialect of a model file's architecture; None (no file: the mock engine) is the plain chat-template one. `template`
+    is the model's own chat template, which tells Qwen4's from Qwen3.5's (both are architecture qwen4exp)."""
     if arch == "deepseek41":
         from serve.models.deepseek41 import DeepSeek41
         return DeepSeek41()
     if arch in ("qwen4exp", None):
-        from serve.models.qwen4exp import Qwen4Exp
-        return Qwen4Exp()
+        from serve.models.qwen4exp import Qwen4, Qwen4Exp, is_qwen4_template
+        return Qwen4() if template is not None and is_qwen4_template(template) else Qwen4Exp()
     raise ValueError(f"no dialect for architecture {arch!r}")

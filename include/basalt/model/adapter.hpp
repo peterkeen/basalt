@@ -250,8 +250,11 @@ public:
     struct PreTokenizer {
         const char* name = "";
         void (*split)(const char* text, size_t size, std::vector<size_t>& ends) = nullptr;
+        bool ignore_merges = false;
     };
     virtual PreTokenizer pretokenizer() const = 0;
+    /// Every pre-tokenizer the model's packs may name (the pack's tokenizer.json says which); the first one is `pretokenizer()`.
+    virtual std::vector<PreTokenizer> pretokenizers() const { return {pretokenizer()}; }
     virtual program::grammar::ToolForm tool_form() const = 0;
     /// The options object of this model: the common flags and its own.
     virtual std::unique_ptr<program::CommonOptions> make_options() const;

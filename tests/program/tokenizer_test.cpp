@@ -125,6 +125,17 @@ void synthetic() {
     // the same piece twice: the memo returns the same ids
     CHECK(t.encode("abcabc abcabc", false, {}, ids, err));
     CHECK(t.encode("abcabc abcabc", false, {}, ids, err));
+    // ignore_merges: a piece that is an entry is that token (abc, which the merges build as a, bc); others still merge
+    Tokenizer whole;
+    whole.set_pretokenize(kAny);
+    whole.set_ignore_merges(true);
+    CHECK(whole.load(vocab, merges, types, err));
+    CHECK(whole.encode("abc", false, {}, ids, err));
+    CHECK((ids == std::vector<int32_t>{257}));
+    CHECK(whole.encode("abcx", false, {}, ids, err));
+    CHECK((ids == std::vector<int32_t>{'a', 258, 'x'}));
+    CHECK(whole.encode("x<|ctl|>y", true, {}, ids, err));
+    CHECK((ids == std::vector<int32_t>{'x', 261, 'y'}));
     std::string bad;
     CHECK(!t.load("{\"a\":1", "", "[]", bad));
 }
@@ -134,12 +145,14 @@ int parity(const std::string& dir, const std::string& golden) {
     std::string err;
     const auto t0 = std::chrono::steady_clock::now();
     // the rule the pack names
-    const PreTok pre = read_all(dir + "/tokenizer.json").find("\"pre\": \"joyai-llm\"") != std::string::npos ? kJoyai : kQwen35;
+    const std::string cfg = read_all(dir + "/tokenizer.json");
+    const PreTok pre = cfg.find("\"pre\": \"joyai-llm\"") != std::string::npos ? kJoyai : kQwen35;
     if (pre == nullptr) {
         std::fprintf(stderr, "the pre-tokenizer of this pack belongs to a model this build left out\n");
         return 1;
     }
     t.set_pretokenize(pre);
+    t.set_ignore_merges(cfg.find("\"pre\": \"qwen4\"") != std::string::npos);
     if (!t.load(read_all(dir + "/vocab.json"), read_all(dir + "/merges.txt"), read_all(dir + "/token_type.json"), err)) {
         std::fprintf(stderr, "load: %s\n", err.c_str());
         return 1;

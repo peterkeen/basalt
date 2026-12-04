@@ -206,6 +206,7 @@ void QfnRuntime::at_exit() {
 int run(Context& context) {
     QfnRuntime runtime(context);
     runtime.pre_ = {"qwen35", basalt::models::qwen4exp::tokenizer::pretok_qwen35};
+    runtime.pres_ = {runtime.pre_, {"qwen4", basalt::models::qwen4exp::tokenizer::pretok_qwen35, true}};
     return runtime.execute();
 }
 

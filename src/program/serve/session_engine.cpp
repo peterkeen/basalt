@@ -773,6 +773,7 @@ int run_session(CommonOptions& o, basalt::core::ModelFile& file, const basalt::m
     std::string err;
     SessionRuntime runtime(o, file, err, model);
     runtime.pre_ = adapter.pretokenizer();
+    runtime.pres_ = adapter.pretokenizers();
     return runtime.execute();
 }
 
