@@ -521,6 +521,158 @@ int main(int argc, char** argv) {
         cudaFreeHost(input);
         cudaFreeHost(list);
     }
+
+    // ---- 5. n_in = 2048 (kA3b): pack/unpack, q80p_mmvq bitwise vs native_mmvq, q80p_vhead, and q80p_top1
+    {
+        constexpr int kNin2 = 2048, kRb2 = 64 * 34;
+        const int rows2 = 248320;
+        std::vector<uint8_t> hw2((size_t) rows2 * kRb2);
+        {
+            std::mt19937 g2(2048);
+            std::normal_distribution<float> nd(0.0f, 0.04f);
+            for (int r = 0; r < rows2; ++r) {
+                for (int b = 0; b < 64; ++b) {
+                    float vals[32], amax = 0.0f;
+                    for (int i = 0; i < 32; ++i) { vals[i] = nd(g2); amax = std::max(amax, std::fabs(vals[i])); }
+                    const float d = amax / 127.0f;
+                    const __half dh = __float2half(d);
+                    uint8_t* dst = &hw2[(size_t) r * kRb2 + (size_t) b * 34];
+                    std::memcpy(dst, &dh, 2);
+                    const float inv = d > 0.0f ? 1.0f / d : 0.0f;
+                    for (int i = 0; i < 32; ++i)
+                        dst[2 + i] = (uint8_t) (int8_t) std::clamp<int>((int) std::lrintf(vals[i] * inv), -127, 127);
+                }
+            }
+        }
+        // Plant distinct strong rows so argmax & top-20 match real logit distributions
+        std::vector<float> hx2((size_t) kMaxT * kNin2);
+        {
+            std::mt19937 g2(4096);
+            std::normal_distribution<float> nd(0.0f, 1.0f);
+            for (float& v : hx2) v = nd(g2);
+            for (int c = 0; c < kMaxT; ++c) {
+                const int target = 1000 + c * 31337;
+                for (int b = 0; b < 64; ++b) {
+                    uint8_t* dst = &hw2[(size_t) target * kRb2 + (size_t) b * 34];
+                    const __half dh = __float2half(0.008f);
+                    std::memcpy(dst, &dh, 2);
+                    for (int i = 0; i < 32; ++i) {
+                        const float v = hx2[(size_t) c * kNin2 + b * 32 + i];
+                        dst[2 + i] = (uint8_t) (int8_t) (v >= 0.0f ? 90 : -90);
+                    }
+                }
+            }
+        }
+        void *w82 = nullptr, *wp2 = nullptr, *rt2 = nullptr, *xq2 = nullptr, *tscr = nullptr;
+        float *xd2 = nullptr, *y02 = nullptr, *y12 = nullptr, *p_d = nullptr;
+        int *id_d = nullptr;
+        const size_t xb2 = k::native_q8_1_bytes(kNin2, kMaxT);
+        ck(cudaMalloc(&w82, hw2.size()), "w82");
+        ck(cudaMalloc(&wp2, hw2.size()), "wp2");
+        ck(cudaMalloc(&rt2, hw2.size()), "rt2");
+        ck(cudaMalloc((void**) &xd2, hx2.size() * 4), "xd2");
+        ck(cudaMalloc(&xq2, xb2), "xq2");
+        ck(cudaMalloc((void**) &y02, (size_t) kMaxT * rows2 * 4), "y02");
+        ck(cudaMalloc((void**) &y12, (size_t) kMaxT * rows2 * 4), "y12");
+        ck(cudaMalloc(&tscr, k::q80p_top1_scratch_bytes()), "tscr");
+        ck(cudaMalloc((void**) &id_d, sizeof(int)), "id_d");
+        ck(cudaMalloc((void**) &p_d, sizeof(float)), "p_d");
+        ck(cudaMemcpyAsync(w82, hw2.data(), hw2.size(), cudaMemcpyHostToDevice, s), "w82 up");
+        ck(cudaMemcpyAsync(wp2, hw2.data(), hw2.size(), cudaMemcpyHostToDevice, s), "wp2 up");
+        ck(cudaMemcpyAsync(xd2, hx2.data(), hx2.size() * 4, cudaMemcpyHostToDevice, s), "xd2 up");
+        k::native_quantize_q8_1(xd2, xq2, kNin2, kMaxT, s);
+        k::q80p_pack(wp2, rows2, s, kNin2);
+        ck(cudaMemcpyAsync(rt2, wp2, hw2.size(), cudaMemcpyDeviceToDevice, s), "rt2 cp");
+        k::q80p_unpack(rt2, rows2, s, kNin2);
+        std::vector<uint8_t> hrt2(hw2.size());
+        ck(cudaMemcpyAsync(hrt2.data(), rt2, hw2.size(), cudaMemcpyDeviceToHost, s), "rt2 down");
+        ck(cudaStreamSynchronize(s), "rt2 sync");
+        const bool rt_ok = std::memcmp(hrt2.data(), hw2.data(), hw2.size()) == 0;
+        std::printf("n_in 2048 planes: pack + unpack %s\n", rt_ok ? "bitwise" : "DIFFERS");
+        if (!rt_ok) fail = 1;
+
+        std::vector<float> ref2((size_t) kMaxT * rows2);
+        for (int nc = 1; nc <= kMaxT; ++nc) {
+            k::native_mmvq(8, w82, xq2, y02, kNin2, rows2, nc, s);
+            k::q80p_mmvq(wp2, xq2, y12, kNin2, rows2, nc, s);
+            std::vector<float> a((size_t) nc * rows2), b((size_t) nc * rows2);
+            ck(cudaMemcpyAsync(a.data(), y02, a.size() * 4, cudaMemcpyDeviceToHost, s), "a2");
+            ck(cudaMemcpyAsync(b.data(), y12, b.size() * 4, cudaMemcpyDeviceToHost, s), "b2");
+            ck(cudaStreamSynchronize(s), "mmvq2 sync");
+            if (nc == kMaxT) ref2 = a;
+            const bool ok = std::memcmp(a.data(), b.data(), a.size() * 4) == 0;
+            std::printf("n_in 2048 q80p_mmvq ncols %d: vs native_mmvq %s\n", nc, ok ? "bitwise" : "DIFFERS");
+            if (!ok) fail = 1;
+        }
+        for (int K : {1, 20, 64}) {
+            ck(cudaMemcpyAsync(kd, &K, sizeof(int), cudaMemcpyHostToDevice, s), "k2");
+            k::q80p_vhead(wp2, xq2, y12, kNin2, rows2, 4, kd, scratch, s);
+            std::vector<float> b((size_t) 4 * rows2);
+            ck(cudaMemcpyAsync(b.data(), y12, b.size() * 4, cudaMemcpyDeviceToHost, s), "vh2");
+            ck(cudaStreamSynchronize(s), "vh2 sync");
+            long bad = 0;
+            for (int c = 0; c < 4; ++c) {
+                const float* e = &ref2[(size_t) c * rows2];
+                const float* v = &b[(size_t) c * rows2];
+                const auto te = top_ids(e, rows2, K), tv = top_ids(v, rows2, K);
+                for (int i = 0; i < K; ++i)
+                    bad += te[(size_t) i] != tv[(size_t) i] || !same_bits(e[te[(size_t) i]], v[tv[(size_t) i]]);
+            }
+            std::printf("n_in 2048 q80p_vhead K %2d ncols 4: %s (top-K differing %ld)\n", K, bad ? "FAIL" : "ok", bad);
+            if (bad) fail = 1;
+        }
+        // q80p_top1 exact argmax + prob check across all 8 columns
+        int top1_diff = 0;
+        double max_perr = 0.0;
+        for (int c = 0; c < kMaxT; ++c) {
+            const void* xc = (const uint8_t*) xq2 + (size_t) c * 64 * 36;
+            if (!k::q80p_top1(wp2, xc, kNin2, rows2, id_d, p_d, tscr, s)) { fail = 1; break; }
+            int got_id = -1;
+            float got_p = 0.0f;
+            ck(cudaMemcpyAsync(&got_id, id_d, sizeof(int), cudaMemcpyDeviceToHost, s), "id2");
+            ck(cudaMemcpyAsync(&got_p, p_d, sizeof(float), cudaMemcpyDeviceToHost, s), "p2");
+            ck(cudaStreamSynchronize(s), "top1 sync");
+            const float* e = &ref2[(size_t) c * rows2];
+            const int exp_id = top_ids(e, rows2, 1)[0];
+            double z = 0.0;
+            const double emax = e[exp_id];
+            for (int r = 0; r < rows2; ++r) z += std::exp((double) e[r] - emax);
+            const double exp_p = 1.0 / z;
+            top1_diff += (got_id != exp_id);
+            max_perr = std::max(max_perr, std::fabs((double) got_p - exp_p));
+        }
+        std::printf("n_in 2048 q80p_top1 (8 cols): argmax differing %d, max prob abs err %.4f\n", top1_diff, max_perr);
+        if (top1_diff) fail = 1;
+
+        // Cold microbench: native_mmvq ncols=1 vs q80p_vhead K=20 ncols=2 vs q80p_top1
+        double t_nat = 0.0, t_vh2 = 0.0, t_top1 = 0.0;
+        const int K20 = 20;
+        ck(cudaMemcpyAsync(kd, &K20, sizeof(int), cudaMemcpyHostToDevice, s), "k20");
+        for (int it = 0; it < 12; ++it) {
+            float ms;
+            ck(cudaMemsetAsync(flush, it, 256u << 20, s), "fl");
+            cudaEventRecord(e0, s);
+            k::native_mmvq(8, w82, xq2, y02, kNin2, rows2, 1, s);
+            cudaEventRecord(e1, s); cudaEventSynchronize(e1); cudaEventElapsedTime(&ms, e0, e1);
+            if (it >= 2) t_nat += ms;
+
+            ck(cudaMemsetAsync(flush, it + 1, 256u << 20, s), "fl");
+            cudaEventRecord(e0, s);
+            k::q80p_vhead(wp2, xq2, y12, kNin2, rows2, 2, kd, scratch, s);
+            cudaEventRecord(e1, s); cudaEventSynchronize(e1); cudaEventElapsedTime(&ms, e0, e1);
+            if (it >= 2) t_vh2 += ms;
+
+            ck(cudaMemsetAsync(flush, it + 2, 256u << 20, s), "fl");
+            cudaEventRecord(e0, s);
+            k::q80p_top1(wp2, xq2, kNin2, rows2, id_d, p_d, tscr, s);
+            cudaEventRecord(e1, s); cudaEventSynchronize(e1); cudaEventElapsedTime(&ms, e0, e1);
+            if (it >= 2) t_top1 += ms;
+        }
+        std::printf("n_in 2048 cold (248320 rows): native_mmvq(1) %6.1f us | q80p_vhead(2, K20) %6.1f us | q80p_top1 %6.1f us (%.2fx)\n",
+                    1e3 * t_nat / 10, 1e3 * t_vh2 / 10, 1e3 * t_top1 / 10, t_nat / t_top1);
+        cudaFree(w82); cudaFree(wp2); cudaFree(rt2); cudaFree(xd2); cudaFree(xq2);
+        cudaFree(y02); cudaFree(y12); cudaFree(tscr); cudaFree(id_d); cudaFree(p_d);
+    }
     std::printf("%s\n", fail ? "q80_vhead_parity: FAIL" : "q80_vhead_parity: OK");
     return fail;
 }

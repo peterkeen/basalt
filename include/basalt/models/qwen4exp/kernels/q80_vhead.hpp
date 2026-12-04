@@ -19,10 +19,10 @@
 namespace basalt::kernels {
 
 bool q80p_supported(int n_in, int ncols);
-/// Rows [0, n) of a Q8_0 head (2720 bytes each) rewritten as planes, in place.
-void q80p_pack(void* rows, int64_t n, void* stream);
+/// Rows [0, n) of a Q8_0 head (n_in 2560 or 2048) rewritten as planes, in place.
+void q80p_pack(void* rows, int64_t n, void* stream, int n_in = 2560);
 /// Planes back to Q8_0 rows, in place.
-void q80p_unpack(void* rows, int64_t n, void* stream);
+void q80p_unpack(void* rows, int64_t n, void* stream, int n_in = 2560);
 /// Every row exact: y[j * n_out + r] = row r . column j, the bits of native_mmvq on the Q8_0 rows.
 void q80p_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
 /// One column: y[r] = row rows[r] . x, the same bits; a negative entry reads row 0.
@@ -69,5 +69,11 @@ bool q80p_vhead_link_failed(const void* link);
 /// Loads the kernels of the two-stage head and its split on the current device: their first launch must not wait for a
 /// module load behind a kernel that waits for another card.
 void q80p_vhead_prepare();
+
+/// Zero-VRAM 2-bit screened exact top-1 + approximate softmax probability over a bit-plane Q8_0 head (1 column).
+/// Pass 1 reads only scales + bits 6..7 (29.4% of the row); pass 2 scores rows near the best exactly (native_mmvq bits).
+size_t q80p_top1_scratch_bytes();
+bool q80p_top1(const void* weights, const void* x_q8_1, int n_in, int n_out, int* out_id, float* out_prob,
+               void* scratch, void* stream);
 
 }  // namespace basalt::kernels

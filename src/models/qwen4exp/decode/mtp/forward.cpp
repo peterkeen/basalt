@@ -381,6 +381,9 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
                                                    (int) nv, n_tier1_, dvocab_, out_ids_, probs_, proxy_scratch_, cs,
                                                    rows_mapped_)))
             return true;
+        if (T == 1 && !sub && head_->planes() && top_scratch_ != nullptr && diag_ == nullptr &&
+            q80p_top1(head_->weights(), xq_, (int) N, (int) nv, out_ids_, probs_, top_scratch_, cs))
+            return true;
         if (T == 1 && head_->type() == 13 && top_scratch_ != nullptr && diag_ == nullptr &&
             q5k_head_top1(sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N, (int) nv, sub ? dvocab_ : nullptr,
                           out_ids_, probs_, top_scratch_, cs))

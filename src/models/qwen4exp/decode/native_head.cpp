@@ -95,7 +95,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         type_ = (int) tensor->type;
         // a Q8_0 head in bit planes, rewritten in place: the same bytes per row, read by every kernel of this head
         if (type_ == 8 && basalt::kernels::q80p_supported((int) n_in, 1)) {
-            basalt::kernels::q80p_pack(weights_, n_out, nullptr);
+            basalt::kernels::q80p_pack(weights_, n_out, nullptr, (int) n_in);
             if (cudaDeviceSynchronize() != cudaSuccess) {
                 err = "native head: the bit planes failed";
                 return false;

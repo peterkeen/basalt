@@ -1,4 +1,5 @@
 #include "common.hpp"
+#include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 
 namespace basalt::core {
 
@@ -188,7 +189,8 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
             diag_ = nullptr;
     }
     if (top_scratch_ == nullptr) {
-        const size_t b = basalt::kernels::q5k_head_top1_scratch_bytes();
+        const size_t b = std::max(basalt::kernels::q5k_head_top1_scratch_bytes(),
+                                  basalt::kernels::q80p_top1_scratch_bytes());
         if (cudaMalloc(&top_scratch_, b) != cudaSuccess) { err = "mtp: the draft head's argmax scratch does not fit"; return false; }
         cudaMemset(top_scratch_, 0, b);
         cudaDeviceSynchronize();
