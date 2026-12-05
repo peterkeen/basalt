@@ -51,7 +51,10 @@ constexpr int RING_MAX = 384;           // the arrays; the ring itself is ring_s
 // The chunk size from which every expert streams: below it only the routed experts are staged.  Staging every
 // non-resident expert costs the same whatever the chunk, so it pays only once most of them are routed anyway.
 extern int64_t g_stream_all_min;
-inline int64_t stream_all_min() { return g_stream_all_min; }
+inline int64_t stream_all_min() {
+    if (g_stream_all_min > 0) return g_stream_all_min;
+    return basalt::models::qwen4exp::shape_index() == basalt::models::qwen4exp::kA3bShape ? 3072 : 6144;
+}
 // The streamed ring's slots (one whole expert blob each, the same for every pack).  g_ring_depth caps the depth the
 // next layout is laid out with (a prompt read beside decoding slots lends fewer cache slots with a shallower ring).
 constexpr int kPrefillRing = 256;
