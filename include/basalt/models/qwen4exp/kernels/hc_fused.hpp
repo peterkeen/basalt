@@ -26,6 +26,10 @@ namespace basalt::kernels {
 
 struct HcFusedArgs {
     int T = 0;                          ///< tokens, 1..8; token t's rows at the fixed strides below
+    int n_embd = 2560;                  ///< hidden width (2560 for Flash-Next, 2048 for Qwen4-35B-A3B)
+    int hc_lr = 320;                    ///< hyper-connection low rank (320 or 256)
+    int n_expert = 512;                 ///< router experts (512 or 256)
+    int k_top = 10;                     ///< routed experts per token (10 or 8)
     const float* R = nullptr;           ///< [T][hc * n_embd]
     float* R_out = nullptr;             ///< == R for the in-place update
     bool apply = false;                 ///< fold the previous half's write
@@ -80,7 +84,7 @@ bool hc8_enabled();
 /// Whether a read writes HcFusedArgs::xq.
 bool hc_fused_q8_rows_ok();
 /// The arrivals a read adds to HcFusedArgs::pub_ctr[0] (its router items').
-unsigned hc_fused_pub_arrivals();
+unsigned hc_fused_pub_arrivals(int n_embd = 2560);
 /// Quantize the bf16 matrix w [rows][cols] (cols a multiple of 32) to an 8-bit copy on the current device, once per
 /// pointer, outside any stream capture.  The engine loads the model file's copies (hc8_upload); this quantizer is the
 /// tests' and the reference tools/convert/hc8.py matches bit for bit.  A row's scales start every (cols / 32 rounded up to 8) f16; the copy and its

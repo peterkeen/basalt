@@ -117,12 +117,14 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         h.w_up = (const uint16_t*) wu[half]->data; h.w_inject = (const uint16_t*) wi[half]->data;
         h.eps = EPS; h.lo = v_.lo_; h.rs = v_.rs_; h.inject_out = inj_out;
         h.mixed = v_.mixed_; h.xn = v_.xn_;
+        h.n_embd = (int) N; h.hc_lr = (int) g.hc_lr; h.n_expert = (int) NE; h.k_top = (int) K;
         return h;
     };
     const bool read_q8 = dec_hc && hc_fused_q8_rows_ok();
     const WeightRef* w_router = v.get("ffn_gate_inp.weight");
     const bool router_multi = w_router != nullptr && native_router_supported(NE, K);
-    const bool router_hc = router_multi && NE == 512 && K == 10;   // the fused hc read's router is built for 512 experts, 10 picks
+    const bool router_hc = router_multi && g.norm_topk &&
+                           ((NE == 512 && K == 10 && N == 2560) || (NE == 256 && K == 8 && N == 2048));
     // the GDN mixer split by key head: the layer's q8_1 rows and a doorbell for the peer's key heads; in a batch
     // window CUDA0 runs the whole layer and the doorbell only passes
     const bool gs_ring = dm && v_.gs_nk0_ > 0 && !is_qsa_layer(g, l);
@@ -158,6 +160,18 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             mid_ok = mid_chain_supported(ma);
         }
     }
+    bool pre_q8 = false;
+    if (read_q8) {
+        if (gs_ring) {
+            pre_q8 = true;
+        } else if (!is_qsa_layer(g, l)) {
+            const WeightRef *wqkv = v.get("attn_qkv.weight"), *wg = v.get("attn_gate.weight");
+            pre_q8 = !wqkv || !wg || wqkv->native_type != 30 || wg->native_type != 30;
+        } else {
+            const WeightRef *wq = v.get("attn_q.weight"), *wk = v.get("attn_k.weight"), *wv = v.get("attn_v.weight");
+            pre_q8 = !wq || !wk || !wv || wq->native_type != 30 || wk->native_type != 30 || wv->native_type != 30;
+        }
+    }
     {
         // the read's first kernel follows a combine, copy or wait: a plain launch, except after the device-planned
         // tail's combine kernel (PDL2)
@@ -165,13 +179,13 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         PdlScope ps(pdl, !after_kernel);
         if (dec_hc) {
             HcFusedArgs h = hc_args(0, pending, v_.inj2_, v_.inj_);
-            if (read_q8) h.xq = v_.xq_;
+            if (pre_q8) h.xq = v_.xq_;
             // the GDN qkv+z pair kernel follows (dense_tc_pair_mask & 16): its blocks start on the SMs the read leaves
-            h.next_early = mid_ok || (read_q8 && (kernels::dense_tc_pair_mask() & 16) &&
+            h.next_early = mid_ok || (pre_q8 && (kernels::dense_tc_pair_mask() & 16) &&
                            !is_qsa_layer(g, l) && N == 2560 && n <= kDecMaxT &&
                            dec_gdnf_mode() != 0);
             // a QSA layer's query projection follows (qsaf_wide path): its blocks start with the read
-            if (read_q8 && is_qsa_layer(g, l) && N == 2560 && n <= kDecMaxT) {
+            if (pre_q8 && is_qsa_layer(g, l) && N == 2560 && n <= kDecMaxT) {
                 const QsaState& st0 = ss.qsa_states[qsa_idx[(size_t) l]];
                 h.next_early = st0.kv_int8 && !st0.kv_rot && !st0.kv_hybrid && !st0.kv_q4 &&
                                qsa_dec_fused_supported(s) &&
@@ -185,7 +199,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     }
     stamp(l, 1);
     if (gs_ring) {
-        if (!read_q8) native_quantize_q8_1(v_.mixed_, v_.xq_, (int) N, n, cs);
+        if (!pre_q8) native_quantize_q8_1(v_.mixed_, v_.xq_, (int) N, n, cs);
         const int64_t r = l - v_.lb_;
         dec_moe_mix_publish(v_.xq_, v_.mixed_, n, (int) N, v_.gs_m_xq_ + (size_t) r * v_.dm_->xq_stride,
                             v_.gs_m_x_ + (size_t) r * v_.dm_->x_stride, v_.dm_->m_w + 48, (uint32_t) (r + 1), gs_split, cs);
@@ -209,9 +223,9 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         if (mid_ok) {
             // the middle ran in the mid chain
         } else if (!is_qsa_layer(g, l)) {
-            if (!gdn(l, v, read_q8, gs_split)) return false;
+            if (!gdn(l, v, pre_q8, gs_split)) return false;
         } else {
-            if (!qsa(l, v, read_q8)) return false;
+            if (!qsa(l, v, pre_q8)) return false;
         }
     } catch (const std::exception& e) {
         err = "verify layer " + std::to_string(l) + ": " + e.what();
@@ -240,7 +254,9 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     // the read's router items also dot the shared expert's gate input and write its q8_1 rows: its side branch is
     // its three projections (gate and up side by side), and post's combine applies the gate
     const WeightRef* w_gi = v.get("ffn_gate_inp_shexp.weight");
+    const WeightRef *w_sg = v.get("ffn_gate_shexp.weight"), *w_su = v.get("ffn_up_shexp.weight");
     sh_read = glue_on && w_gi != nullptr && w_gi->bytes == (uint64_t) N * 2 && ((uintptr_t) w_gi->data & 15u) == 0;
+    const bool sh_q8 = sh_read && (!w_sg || !w_su || w_sg->native_type != 30 || w_su->native_type != 30);
     {
         PdlScope ps(pdl);   // after the out projection's kernel
         if (dec_hc) {
@@ -256,7 +272,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                 if (sh_read) {
                     h.w_gate_sh = (const uint16_t*) w_gi->data;
                     h.gate_sh = v_.sh_g_;
-                    h.xq_sh = v_.sh_xq_;
+                    if (sh_q8) h.xq_sh = v_.sh_xq_;
                 }
                 routed = true;
             }
@@ -336,7 +352,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         if (glue_on) {   // the ring's work inside post's gate/up launch, released by the read's counts
             glue_ring = ra;
             glue_ring.mode = 2; glue_ring.kinds = true;
-            glue_ring.pub_ctr = v_.dm_->pub + 4 * r; glue_ring.pub_target = hc_fused_pub_arrivals();
+            glue_ring.pub_ctr = v_.dm_->pub + 4 * r; glue_ring.pub_target = hc_fused_pub_arrivals((int) N);
             ring_fork = false;
         } else if (pk_ring) {   // the ring beside, CUDA0's plan and rows here
             cudaEventRecord(v_.ev_ring_, cs);
@@ -392,7 +408,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             PdlScope psh(false);   // the side chain's kernels follow each other
             if (sh_read)
                 shared_expert_multi_rows(n, nsw, v_.sh_gate_, v_.sh_up_, v_.shared_, N, g.n_ff, sh_stream, v_.sh_hi2_,
-                                         v_.ev_sh2_);
+                                         v_.ev_sh2_, xm);
             else
                 shared_expert_multi(n, xm, nsw, (const uint16_t*) wgi->data, v_.sh_gate_,
                                     v_.sh_up_, v_.sh_g_, v_.shared_, N, g.n_ff, sh_stream);
