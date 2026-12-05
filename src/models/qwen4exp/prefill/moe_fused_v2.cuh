@@ -23,11 +23,12 @@ constexpr int GU_ROWS_K = 2560, D_ROWS_K = 640;
 
 constexpr int T_IQ2_XXS = GGML_TYPE_IQ2_XXS, T_IQ2_XS = GGML_TYPE_IQ2_XS, T_IQ2_S = GGML_TYPE_IQ2_S,
               T_IQ3_XXS = GGML_TYPE_IQ3_XXS, T_IQ3_S = GGML_TYPE_IQ3_S, T_IQ4_XS = GGML_TYPE_IQ4_XS,
-              T_IQ4_NL = GGML_TYPE_IQ4_NL, T_Q2_0 = GGML_TYPE_Q2_0, T_Q8_0 = GGML_TYPE_Q8_0;
+              T_IQ4_NL = GGML_TYPE_IQ4_NL, T_Q2_0 = GGML_TYPE_Q2_0, T_Q8_0 = GGML_TYPE_Q8_0,
+              T_Q5_K = GGML_TYPE_Q5_K, T_Q5_1 = GGML_TYPE_Q5_1;
 
 __host__ __device__ constexpr int sb_bytes(int t) {
     return t == T_IQ2_XXS ? 66 : t == T_IQ2_XS ? 74 : t == T_IQ2_S ? 82 : t == T_IQ3_XXS ? 98 : t == T_IQ3_S ? 110
-         : t == T_IQ4_XS ? 136 : t == T_Q8_0 ? 34 : 18;
+         : t == T_IQ4_XS ? 136 : t == T_Q8_0 ? 34 : t == T_Q5_K ? 176 : t == T_Q5_1 ? 24 : 18;
 }
 __host__ __device__ constexpr bool per16(int t) { return t == T_IQ2_XS || t == T_IQ2_S; }
 __host__ __device__ constexpr int grid_bytes(int t) {
@@ -47,16 +48,23 @@ struct V2 {
     static constexpr bool MIX = GU && (WU != WT);
     static constexpr bool SPLIT2 = GU && (WT == T_IQ3_S || WT == T_IQ4_XS);
     static constexpr bool Q8_HALF = (WT == T_Q8_0);
+    static constexpr bool Q5K_HALF = (WT == T_Q5_K);
+    static constexpr bool HALF_UNIT = Q8_HALF || Q5K_HALF;
+    static constexpr bool HAS_MIN = (WT == T_Q5_K || WT == T_Q5_1);
+    static constexpr bool WRITE_SUM = GU && (WT == T_Q5_K);
+    static constexpr bool ALIGN16 = Q5K_HALF || (WT == T_Q5_1);
     static constexpr bool K16 = per16(WT) || (MIX && per16(WU));
     static constexpr int K = GU ? GU_K : D_K;
     static constexpr int NC = K / 128;
-    static constexpr int CPR = (GU && !SPLIT2 && !Q8_HALF) ? 2 : 1;
-    static constexpr int NU = Q8_HALF ? (NC * 2) : (NC / CPR);
+    static constexpr int CPR = (GU && !SPLIT2 && !HALF_UNIT) ? 2 : 1;
+    static constexpr int NU = HALF_UNIT ? (NC * 2) : (NC / CPR);
 
     // Contiguous unit bytes when !SPLIT2; for SPLIT2, two sub-spans from the 256-value superblock of size SB.
     // For Q8_HALF (Q8_0): two 34-byte blocks (64 values = 68 bytes) per raw unit, two units per 128-value chunk.
+    // For Q5K_HALF (Q5_K): dm+scales (16B) + qh (32B) + 64-val qs (32B) = 80B per unit, 16-byte aligned.
+    // For Q5_1: four 24-byte blocks (128 values = 96B) per unit, 16-byte aligned.
     static constexpr int SB = sb_bytes(WT);
-    static constexpr int RB = Q8_HALF ? 68 : (GU ? SB : (WT == T_IQ4_NL ? 72 : 36));
+    static constexpr int RB = Q8_HALF ? 68 : Q5K_HALF ? 80 : (WT == T_Q5_1 ? 96 : (GU ? SB : (WT == T_IQ4_NL ? 72 : 36)));
     static constexpr int RB_U = MIX ? sb_bytes(WU) : RB;
 
     // SPLIT2 sub-spans: IQ3_S copies [32*h .. +34) into [0..48) and [66 .. +44) into [48..112);
@@ -67,6 +75,8 @@ struct V2 {
     static constexpr int LEN_B = WT == T_IQ3_S ? 44 : 64;
 
     static constexpr int SLOT = Q8_HALF ? 96
+                              : Q5K_HALF ? 80
+                              : WT == T_Q5_1 ? 96
                               : SPLIT2 ? 112
                               : (RB <= 66 && RB_U <= 66) ? 80
                               : (RB <= 82 && RB_U <= 82 && GU) ? 96
@@ -75,7 +85,8 @@ struct V2 {
     static constexpr int NFB = (GU ? (2 * D_K) : GU_K) / V2_WR;
     static constexpr int ACT_LD = K / 64 * AB;
     static constexpr int H_LD = (D_K / 64) * AB;
-    static constexpr int OFF_RAW = 2 * V2_ACT;
+    static constexpr int ACT_SZ = V2_NR * V2_CSTR + (HAS_MIN ? 8 : 4) * V2_NR * 4;
+    static constexpr int OFF_RAW = 2 * ACT_SZ;
     static constexpr int RAWBUF = V2_WR * SLOT;
     static constexpr int OFF_SROW = OFF_RAW + 2 * RAWBUF;
     static constexpr int OFF_GRID = OFF_SROW + V2_NR * 4;
@@ -84,10 +95,10 @@ struct V2 {
     static constexpr int SMEM = OFF_MISC + 16;
 
     static_assert(SLOT % 16 == 0 && NC % CPR == 0, "v2 layout");
-    static_assert(SPLIT2 || (SLOT >= 14 + RB && SLOT >= 14 + RB_U), "v2 raw slot");
+    static_assert(SPLIT2 || ALIGN16 || (SLOT >= 14 + RB && SLOT >= 14 + RB_U), "v2 raw slot");
     static_assert(!SPLIT2 || (NP_A * 16 >= 14 + LEN_A && SLOT - OFF_B_SM >= 14 + LEN_B), "v2 split slot");
     static_assert(V2_WR * NP % kV2Threads == 0 && V2_NR * 12 % kV2Threads == 0, "v2 copy loops");
-    static_assert(8 * V2_NR * 4 <= V2_ACT, "H scale exchange fits in a chunk stage");
+    static_assert(8 * V2_NR * 4 <= ACT_SZ, "H scale exchange fits in a chunk stage");
 };
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -167,7 +178,8 @@ __device__ __forceinline__ void dec_sub(const uint8_t* sm, uint32_t ro_a, [[mayb
                                         [[maybe_unused]] int ib, [[maybe_unused]] int j, uint32_t t,
                                         [[maybe_unused]] const uint32_t* grid,
                                         [[maybe_unused]] const uint32_t (&kv)[4], [[maybe_unused]] float dd,
-                                        uint32_t& lo, uint32_t& hi, float& dw0, float& dw1) {
+                                        uint32_t& lo, uint32_t& hi, float& dw0, float& dw1, float& mw0) {
+    mw0 = 0.0f;
     if constexpr (T == T_IQ2_XXS) {
         const uint32_t hn = t & 1u, la = t >> 1, lb = 2u + la;
         const uint32_t ia = sm[ro_a + 2 + 8 * ib + la], ib_idx = sm[ro_a + 2 + 8 * ib + lb];
@@ -228,6 +240,27 @@ __device__ __forceinline__ void dec_sub(const uint8_t* sm, uint32_t ro_a, [[mayb
         lo = lds32_2a(sm, bo + 2u + 4u * t);
         hi = lds32_2a(sm, bo + 18u + 4u * t);
         dw0 = dw1 = half_at(lds16(sm, bo));
+    } else if constexpr (T == T_Q5_K) {
+        const uint32_t qs_lo = *(const uint32_t*) (sm + ro_a + 48u + 4u * t);
+        const uint32_t qs_hi = *(const uint32_t*) (sm + ro_a + 64u + 4u * t);
+        const uint32_t qh_lo = *(const uint32_t*) (sm + ro_a + 16u + 4u * t);
+        const uint32_t qh_hi = *(const uint32_t*) (sm + ro_a + 32u + 4u * t);
+        const uint32_t sub = (uint32_t) (ib & 1);
+        lo = ((qs_lo >> (4u * sub)) & 0x0F0F0F0Fu) | (((qh_lo >> ib) << 4) & 0x10101010u);
+        hi = ((qs_hi >> (4u * sub)) & 0x0F0F0F0Fu) | (((qh_hi >> ib) << 4) & 0x10101010u);
+        const uint8_t* sc8 = sm + ro_a + 4u;
+        const uint32_t sc = ib < 4 ? (sc8[ib] & 63u) : ((sc8[ib + 4] & 15u) | ((sc8[ib - 4] >> 6) << 4));
+        const uint32_t mn = ib < 4 ? (sc8[ib + 4] & 63u) : ((sc8[ib + 4] >> 4) | ((sc8[ib] >> 6) << 4));
+        dw0 = dw1 = half_at(lds16(sm, ro_a)) * (float) sc;
+        mw0 = -half_at(lds16(sm, ro_a + 2u)) * (float) mn;
+    } else if constexpr (T == T_Q5_1) {
+        const uint32_t bo = ro_a + 24u * (uint32_t) j;
+        const uint32_t vl = *(const uint32_t*) (sm + bo + 8u + 4u * t);
+        const uint32_t qh = *(const uint32_t*) (sm + bo + 4u);
+        lo = (vl & 0x0F0F0F0Fu) | ((((qh >> (4u * t)) & 0xFu) * 0x02040810u) & 0x10101010u);
+        hi = ((vl >> 4) & 0x0F0F0F0Fu) | ((((qh >> (16u + 4u * t)) & 0xFu) * 0x02040810u) & 0x10101010u);
+        dw0 = dw1 = half_at(lds16(sm, bo));
+        mw0 = half_at(lds16(sm, bo + 2u));
     } else {   // T_Q2_0
         const uint32_t bo = ro_a + 18u * (uint32_t) (j >> 1);
         const uint32_t sub = (uint32_t) (j & 1);
@@ -283,7 +316,14 @@ __device__ __forceinline__ void v2_stage(int tid, const Batch& b, const NativeGe
         }
     };
     auto prefetch_unit = [&](const uint8_t* p, int r, int u) {
-        if constexpr (C::SPLIT2) {
+        if constexpr (C::Q5K_HALF) {
+            if ((u & 3) == 0) {
+                const uint8_t* sbp = p + (u >> 2) * C::SB;
+                pf_l2(sbp);
+                pf_l2(sbp + 64);
+                pf_l2(sbp + 128);
+            }
+        } else if constexpr (C::SPLIT2) {
             if ((u & 1) == 0) {
                 const uint8_t* sbp = p + (u >> 1) * C::SB;
                 pf_l2(sbp);
@@ -329,7 +369,11 @@ __device__ __forceinline__ void v2_stage(int tid, const Batch& b, const NativeGe
 #pragma unroll
             for (int k = 0; k < V2_WR * C::NP / kV2Threads; ++k) {
                 const int idx = tid + k * kV2Threads, r = idx / C::NP, p = idx - r * C::NP;
-                if constexpr (C::SPLIT2) {
+                if constexpr (C::Q5K_HALF) {
+                    const uint8_t* sbp = row_ptr(blob, fb, r) + (u >> 2) * C::SB;
+                    const uint8_t* src_p = p < 3 ? (sbp + 16 * p) : (sbp + 48 + 32 * (u & 3) + 16 * (p - 3));
+                    cp16(smem + dst + r * C::SLOT + 16 * p, src_p);
+                } else if constexpr (C::SPLIT2) {
                     const uint8_t* sbp = row_ptr(blob, fb, r) + (u >> 1) * C::SB;
                     const int h = u & 1;
                     if (p < C::NP_A) {
@@ -354,15 +398,18 @@ __device__ __forceinline__ void v2_stage(int tid, const Batch& b, const NativeGe
             }
         };
         auto load_act = [&](int c) {
-            const int so = (c & 1) * V2_ACT;
+            const int so = (c & 1) * C::ACT_SZ;
+            constexpr int AP = C::HAS_MIN ? 16 : 12;
 #pragma unroll
-            for (int k = 0; k < V2_NR * 12 / kV2Threads; ++k) {
-                const int idx = tid + k * kV2Threads, r = idx / 12, p = idx - r * 12;
+            for (int k = 0; k < V2_NR * AP / kV2Threads; ++k) {
+                const int idx = tid + k * kV2Threads, r = idx / AP, p = idx - r * AP;
                 if (r >= nrows) break;
                 const uint8_t* s = act + (size_t) srow[r] * C::ACT_LD + (size_t) (2 * c) * AB;
                 if (p < 8) cp16(smem + so + r * V2_CSTR + 16 * p, s + (p >> 2) * AB + 16 * (p & 3));
+                else if (p < 12) cp4(smem + so + V2_NR * V2_CSTR + 4 * ((p - 8) * V2_NR + r),
+                                     s + ((p - 8) >> 1) * AB + 64 + 4 * (p & 1));
                 else cp4(smem + so + V2_NR * V2_CSTR + 4 * ((p - 8) * V2_NR + r),
-                         s + ((p - 8) >> 1) * AB + 64 + 4 * (p & 1));
+                         s + ((p - 12) >> 1) * AB + 72 + 4 * (p & 1));
             }
         };
         load_raw(0);
@@ -384,6 +431,7 @@ __device__ __forceinline__ void v2_stage(int tid, const Batch& b, const NativeGe
         auto run_sub = [&](int c, int j, int so) {
             uint32_t a[2][4];
             float dw0[2][2], nm0[2][2];
+            [[maybe_unused]] float mw0[2][2];
             [[maybe_unused]] float dw1[2][2], nm1[2][2];
             const int ib = 4 * (c & 1) + j;
 #pragma unroll
@@ -391,25 +439,27 @@ __device__ __forceinline__ void v2_stage(int tid, const Batch& b, const NativeGe
 #pragma unroll
                 for (int hh = 0; hh < 2; ++hh) {
                     uint32_t lo, hi;
-                    float s0, s1;
+                    float s0, s1, m0;
                     if constexpr (C::MIX) {
                         if (hh == 0)
-                            dec_sub<WT>(smem, pr_a[i][0], pr_b[i][0], ib, j, t, sgrid, kv, dd[i][0], lo, hi, s0, s1);
+                            dec_sub<WT>(smem, pr_a[i][0], pr_b[i][0], ib, j, t, sgrid, kv, dd[i][0], lo, hi, s0, s1, m0);
                         else
-                            dec_sub<WU>(smem, pr_a[i][1], pr_b[i][1], ib, j, t, sgrid_u, kv, dd[i][1], lo, hi, s0, s1);
+                            dec_sub<WU>(smem, pr_a[i][1], pr_b[i][1], ib, j, t, sgrid_u, kv, dd[i][1], lo, hi, s0, s1, m0);
                     } else {
-                        dec_sub<WT>(smem, pr_a[i][hh], pr_b[i][hh], ib, j, t, sgrid, kv, dd[i][hh], lo, hi, s0, s1);
+                        dec_sub<WT>(smem, pr_a[i][hh], pr_b[i][hh], ib, j, t, sgrid, kv, dd[i][hh], lo, hi, s0, s1, m0);
                     }
                     a[i][hh] = lo;
                     a[i][2 + hh] = hi;
                     dw0[i][hh] = s0;
                     nm0[i][hh] = -MAGICF * s0;
+                    if constexpr (C::HAS_MIN) mw0[i][hh] = m0;
                     if constexpr (C::K16) {
                         dw1[i][hh] = s1;
                         nm1[i][hh] = -MAGICF * s1;
                     }
                 }
             const float* sdx = (const float*) (smem + so + V2_NR * V2_CSTR) + j * V2_NR;
+            [[maybe_unused]] const float* ssx = sdx + 4 * V2_NR;
 #pragma unroll
             for (int np = 0; np < 8; ++np) {
                 if (np >= npairs) break;
@@ -418,6 +468,8 @@ __device__ __forceinline__ void v2_stage(int tid, const Batch& b, const NativeGe
 #pragma unroll
                 for (int nn = 0; nn < 2; ++nn) {
                     const float2 dx = *(const float2*) (sdx + 16 * np + 8 * nn + 2 * t);
+                    [[maybe_unused]] float2 sx;
+                    if constexpr (C::HAS_MIN) sx = *(const float2*) (ssx + 16 * np + 8 * nn + 2 * t);
 #pragma unroll
                     for (int i = 0; i < 2; ++i) {
                         float* ac = acc[i][2 * np + nn];
@@ -440,10 +492,17 @@ __device__ __forceinline__ void v2_stage(int tid, const Batch& b, const NativeGe
                         } else {
                             int d[4];
                             mma32(d, a[i], bq[2 * nn], bq[2 * nn + 1]);
-                            ac[0] = __fmaf_rn(__fmaf_rn(__int_as_float(d[0]), dw0[i][0], nm0[i][0]), dx.x, ac[0]);
-                            ac[1] = __fmaf_rn(__fmaf_rn(__int_as_float(d[1]), dw0[i][0], nm0[i][0]), dx.y, ac[1]);
-                            ac[2] = __fmaf_rn(__fmaf_rn(__int_as_float(d[2]), dw0[i][1], nm0[i][1]), dx.x, ac[2]);
-                            ac[3] = __fmaf_rn(__fmaf_rn(__int_as_float(d[3]), dw0[i][1], nm0[i][1]), dx.y, ac[3]);
+                            if constexpr (C::HAS_MIN) {
+                                ac[0] = __fmaf_rn(mw0[i][0], sx.x, __fmaf_rn(__fmaf_rn(__int_as_float(d[0]), dw0[i][0], nm0[i][0]), dx.x, ac[0]));
+                                ac[1] = __fmaf_rn(mw0[i][0], sx.y, __fmaf_rn(__fmaf_rn(__int_as_float(d[1]), dw0[i][0], nm0[i][0]), dx.y, ac[1]));
+                                ac[2] = __fmaf_rn(mw0[i][1], sx.x, __fmaf_rn(__fmaf_rn(__int_as_float(d[2]), dw0[i][1], nm0[i][1]), dx.x, ac[2]));
+                                ac[3] = __fmaf_rn(mw0[i][1], sx.y, __fmaf_rn(__fmaf_rn(__int_as_float(d[3]), dw0[i][1], nm0[i][1]), dx.y, ac[3]));
+                            } else {
+                                ac[0] = __fmaf_rn(__fmaf_rn(__int_as_float(d[0]), dw0[i][0], nm0[i][0]), dx.x, ac[0]);
+                                ac[1] = __fmaf_rn(__fmaf_rn(__int_as_float(d[1]), dw0[i][0], nm0[i][0]), dx.y, ac[1]);
+                                ac[2] = __fmaf_rn(__fmaf_rn(__int_as_float(d[2]), dw0[i][1], nm0[i][1]), dx.x, ac[2]);
+                                ac[3] = __fmaf_rn(__fmaf_rn(__int_as_float(d[3]), dw0[i][1], nm0[i][1]), dx.y, ac[3]);
+                            }
                         }
                     }
                 }
@@ -452,8 +511,8 @@ __device__ __forceinline__ void v2_stage(int tid, const Batch& b, const NativeGe
 
 #pragma unroll 1
         for (int c = 0; c < C::NC; ++c) {
-            const int so = (c & 1) * V2_ACT;
-            if constexpr (C::Q8_HALF) {
+            const int so = (c & 1) * C::ACT_SZ;
+            if constexpr (C::HALF_UNIT) {
                 cp_wait<0>();
                 __syncthreads();
                 load_raw(2 * c + 1);
@@ -478,7 +537,7 @@ __device__ __forceinline__ void v2_stage(int tid, const Batch& b, const NativeGe
 #pragma unroll
                         for (int hh = 0; hh < 2; ++hh) {
                             const uint32_t sbase = C::OFF_RAW + (32 * warp + 16 * i + 8 * hh + g) * C::SLOT;
-                            pr_a[i][hh] = sbase + ((lo4[i][hh] + (uint32_t) (u * C::RB)) & 15u);
+                            pr_a[i][hh] = sbase + (C::ALIGN16 ? 0u : ((lo4[i][hh] + (uint32_t) (u * C::RB)) & 15u));
                             pr_b[i][hh] = 0;
                         }
                 }
@@ -499,7 +558,7 @@ __device__ __forceinline__ void v2_stage(int tid, const Batch& b, const NativeGe
 #pragma unroll
                         for (int hh = 0; hh < 2; ++hh) {
                             const uint32_t sbase = C::OFF_RAW + C::RAWBUF + (32 * warp + 16 * i + 8 * hh + g) * C::SLOT;
-                            pr_a[i][hh] = sbase + ((lo4[i][hh] + (uint32_t) (u * C::RB)) & 15u);
+                            pr_a[i][hh] = sbase + (C::ALIGN16 ? 0u : ((lo4[i][hh] + (uint32_t) (u * C::RB)) & 15u));
                             pr_b[i][hh] = 0;
                         }
                 }
@@ -562,7 +621,8 @@ __device__ __forceinline__ void v2_stage(int tid, const Batch& b, const NativeGe
         }
 
         if constexpr (GU) {
-            float* sam = (float*) (smem + (C::NC & 1) * V2_ACT);
+            float* sam = (float*) (smem + (C::NC & 1) * C::ACT_SZ);
+            [[maybe_unused]] int* ssum = (int*) (sam + 8 * V2_NR);
 #pragma unroll
             for (int n = 0; n < 16; ++n)
 #pragma unroll
@@ -588,16 +648,41 @@ __device__ __forceinline__ void v2_stage(int tid, const Batch& b, const NativeGe
                 for (int cc = 0; cc < 2; ++cc) {
                     const int r = 8 * n + 2 * (int) t + cc;
                     const float am = fmaxf(acc[0][n][2 + cc], sam[(warp ^ 1) * V2_NR + r]);
+                    int qs = 0;
                     if (r < nrows) {
                         const float inv = am > 0.0f ? 127.0f / am : 0.0f;
                         uint8_t* o = out + (size_t) (row0 + r) * C::H_LD + (blk >> 1) * AB;
 #pragma unroll
-                        for (int i = 0; i < 2; ++i)
-                            o[32 * hh + 16 * (warp & 1) + 8 * i + g] =
-                                (uint8_t) (int8_t) __float2int_rn(acc[i][n][cc] * inv);
+                        for (int i = 0; i < 2; ++i) {
+                            const int qv = __float2int_rn(acc[i][n][cc] * inv);
+                            o[32 * hh + 16 * (warp & 1) + 8 * i + g] = (uint8_t) (int8_t) qv;
+                            if constexpr (C::WRITE_SUM) qs += qv;
+                        }
                         if ((warp & 1) == 0 && g == 0) *(float*) (o + 64 + 4 * hh) = am / 127.0f;
                     }
+                    if constexpr (C::WRITE_SUM) {
+#pragma unroll
+                        for (int o = 4; o < 32; o <<= 1) qs += __shfl_xor_sync(0xffffffffu, qs, o);
+                        if (g == 0) ssum[warp * V2_NR + r] = qs;
+                    }
                 }
+            if constexpr (C::WRITE_SUM) {
+                __syncthreads();
+                if ((warp & 1) == 0 && g == 0) {
+#pragma unroll
+                    for (int n = 0; n < 16; ++n)
+#pragma unroll
+                        for (int cc = 0; cc < 2; ++cc) {
+                            const int r = 8 * n + 2 * (int) t + cc;
+                            if (r < nrows) {
+                                const float am = fmaxf(sam[warp * V2_NR + r], sam[(warp ^ 1) * V2_NR + r]);
+                                const int sq = ssum[warp * V2_NR + r] + ssum[(warp ^ 1) * V2_NR + r];
+                                uint8_t* o = out + (size_t) (row0 + r) * C::H_LD + (blk >> 1) * AB;
+                                *(float*) (o + 72 + 4 * hh) = (am / 127.0f) * (float) sq;
+                            }
+                        }
+                }
+            }
         } else {
 #pragma unroll
             for (int i = 0; i < 2; ++i)
