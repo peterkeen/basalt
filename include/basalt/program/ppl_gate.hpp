@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <future>
 #include <string>
@@ -69,6 +70,7 @@ public:
     bool finish(std::string& err) {
         const bool ok = wait(err);
         std::fflush(out_);
+        if (dump_ != nullptr) std::fflush(dump_);
         basalt::platform::advise_dontneed(fd_, 0, 0);   // the rows this chunk read need not stay cached
         return ok;
     }
@@ -100,9 +102,39 @@ private:
         if (out_ == nullptr) {
             basalt::log::error("basalt ppl", "cannot write %s", out);
             close_fd();
+            return;
+        }
+        if (const char* dp = std::getenv("BASALT_PPL_DUMP_BASE"); dp != nullptr && dp[0] != '\0') {
+            int64_t dc = n_chunk_;
+            if (const char* dcs = std::getenv("BASALT_PPL_DUMP_CHUNKS"); dcs != nullptr && dcs[0] != '\0') {
+                const int64_t req = std::atoll(dcs);
+                if (req > 0 && req < dc) dc = req;
+            }
+            dump_ = basalt::platform::open_file_utf8(dp, "wb");
+            if (dump_ != nullptr) {
+                dump_chunks_ = dc;
+                const uint32_t h_ctx = (uint32_t) n_ctx_;
+                const int32_t h_nv[2] = {(int32_t) n_vocab_, (int32_t) dump_chunks_};
+                std::vector<int32_t> all_tok((size_t) (dump_chunks_ * n_ctx_));
+                if (read_at(all_tok.data(), all_tok.size() * 4, 20) &&
+                    std::fwrite("_logits_", 1, 8, dump_) == 8 &&
+                    std::fwrite(&h_ctx, 4, 1, dump_) == 1 &&
+                    std::fwrite(h_nv, 4, 2, dump_) == 2 &&
+                    std::fwrite(all_tok.data(), 4, all_tok.size(), dump_) == all_tok.size()) {
+                    basalt::log::info("basalt ppl", "dumping KLD base to %s (%lld chunks, n_ctx=%lld, n_vocab=%lld)",
+                                      dp, (long long) dump_chunks_, (long long) n_ctx_, (long long) n_vocab_);
+                } else {
+                    basalt::log::error("basalt ppl", "failed to initialize KLD dump %s", dp);
+                    std::fclose(dump_);
+                    dump_ = nullptr;
+                }
+            } else {
+                basalt::log::error("basalt ppl", "cannot open KLD dump %s", dp);
+            }
         }
     }
     ~PplGate() {
+        if (dump_ != nullptr) std::fclose(dump_);
         if (out_ != nullptr) std::fclose(out_);
         close_fd();
     }
@@ -153,6 +185,31 @@ private:
             if (lb > -16.0f) kld += std::exp(lb) * (lb - lg[(size_t) i] + lse);
         }
         const double dlogp = std::fabs((double) (lg[(size_t) top_b] - lse) - (double) lb_max);
+        if (dump_ != nullptr && chunk_ >= 0 && chunk_ < dump_chunks_) {
+            float min_out = 0.0f, max_out = -1e30f;
+            for (int64_t i = 0; i < V; ++i) {
+                const float lp = lg[(size_t) i] - lse;
+                if (i == 0 || lp < min_out) min_out = lp;
+                if (i == 0 || lp > max_out) max_out = lp;
+            }
+            const float sc_out = max_out > min_out ? (max_out - min_out) / 65535.0f : 0.0f;
+            const float inv_sc = sc_out > 0.0f ? 1.0f / sc_out : 0.0f;
+            dump_row_.assign((size_t) row_u16_, 0);
+            std::memcpy(dump_row_.data(), &sc_out, 4);
+            std::memcpy(dump_row_.data() + 2, &min_out, 4);
+            uint16_t* dst = dump_row_.data() + 4;
+            for (int64_t i = 0; i < V; ++i) {
+                const float qf = sc_out > 0.0f ? std::round((lg[(size_t) i] - lse - min_out) * inv_sc) : 0.0f;
+                dst[i] = (uint16_t) (qf < 0.0f ? 0 : qf > 65535.0f ? 65535 : (int) qf);
+            }
+            const uint64_t doff = 20 + (uint64_t) dump_chunks_ * (uint64_t) n_ctx_ * 4 +
+                                  ((uint64_t) chunk_ * (uint64_t) rows + (uint64_t) r) * (uint64_t) row_u16_ * 2;
+            if (fseeko(dump_, (off_t) doff, SEEK_SET) != 0 ||
+                std::fwrite(dump_row_.data(), 2, dump_row_.size(), dump_) != dump_row_.size()) {
+                basalt::log::error("basalt ppl", "failed to write KLD dump row chunk=%d pos=%lld", chunk_, (long long) pos);
+                return false;
+            }
+        }
         std::fprintf(out_, "%d\t%lld\t%d\t%.6f\t%.6f\t%.7g\t%d\t%lld\t%lld\t%.6f\n", chunk_, (long long) pos, tgt, nll,
                      nll_base, kld, (int) (top == top_b), (long long) top, (long long) top_b, dlogp);
         return true;
@@ -160,10 +217,12 @@ private:
 
     int fd_ = -1;
     std::FILE* out_ = nullptr;
-    int64_t n_ctx_ = 0, n_vocab_ = 0, n_chunk_ = 0, row_u16_ = 0;
+    std::FILE* dump_ = nullptr;
+    int64_t n_ctx_ = 0, n_vocab_ = 0, n_chunk_ = 0, row_u16_ = 0, dump_chunks_ = 0;
     int chunk_ = -1;
     std::vector<int32_t> tok_;
     std::vector<uint16_t> base_;
+    std::vector<uint16_t> dump_row_;
     std::future<bool> pending_;
 };
 
