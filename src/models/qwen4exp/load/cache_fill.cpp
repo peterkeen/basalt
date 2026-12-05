@@ -1,4 +1,5 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/kernels/expert_requant.hpp"
 #include "context.hpp"
 
 namespace basalt::models::qwen4exp::generate {
@@ -159,10 +160,29 @@ int cache_fill(Context& context) {
         // **AND ONE SLOT IS READ BACK AND COMPARED.**  A residency table that is right about indices and wrong
         // about bytes produces a plausible token, which is this project's most expensive failure mode; the
         // cache's own `verify_slot` is the check and it costs one blob-sized D2H at startup.
-        if (prefilled > 0 && !xcache.verify_slot(xcache.slot_of(profile[0].first, profile[0].second),
-                                srcp->blob(profile[0].first, profile[0].second), err,
-                                (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(profile[0].first))) {
-            return fatal_start_error(err);
+        if (prefilled > 0) {
+            const int64_t l0 = profile[0].first, e0 = profile[0].second;
+            const int64_t dst_b = (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(l0);
+            if (srcp == &src && src.requant().active) {
+                const auto& rq = src.requant();
+                const uint64_t src_b = rq.src_blob_bytes[(size_t) l0];
+                const uint8_t* raw = src.blob(l0, e0);
+                void *d_in = nullptr, *d_out = nullptr;
+                std::vector<uint8_t> expected((size_t) dst_b);
+                const bool ok = raw != nullptr &&
+                                cudaMalloc(&d_in, (size_t) src_b) == cudaSuccess &&
+                                cudaMalloc(&d_out, (size_t) dst_b) == cudaSuccess &&
+                                cudaMemcpy(d_in, raw, (size_t) src_b, cudaMemcpyHostToDevice) == cudaSuccess &&
+                                basalt::kernels::q8_0_expert_requant(d_in, d_out, rq.n_embd, rq.n_ff, rq.dst_gu, rq.dst_d, nullptr) &&
+                                cudaMemcpy(expected.data(), d_out, (size_t) dst_b, cudaMemcpyDeviceToHost) == cudaSuccess;
+                if (d_in) cudaFree(d_in);
+                if (d_out) cudaFree(d_out);
+                if (!ok) return fatal_start_error("slot 0 requant verify failed");
+                if (!xcache.verify_slot(xcache.slot_of(l0, e0), expected.data(), err, dst_b))
+                    return fatal_start_error(err);
+            } else if (!xcache.verify_slot(xcache.slot_of(l0, e0), srcp->blob(l0, e0), err, dst_b)) {
+                return fatal_start_error(err);
+            }
         }
         basalt::log::info("basalt generate", "pre-filled %lld of %lld slots from the profile in %.1f s (%.0f MB/s); "
                              "slot 0 verified",

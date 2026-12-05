@@ -16,6 +16,7 @@ struct Context {
     basalt::core::ModelFile* model_file = nullptr;
     const basalt::core::PackFiles* pack_files = nullptr;
     const basalt::core::ExpertFiles* expert_files = nullptr;
+    const basalt::core::ExpertRequant* expert_requant = nullptr;
     const bool* peer_streamed_share = nullptr;
     bool* split_want = nullptr;
     const int* split_cap = nullptr;

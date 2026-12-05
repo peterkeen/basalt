@@ -17,6 +17,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     basalt::core::ModelSources srcs;
     basalt::core::ModelFile model_file;
     basalt::core::ModelGeometry gm;
+    basalt::core::ExpertRequant expert_requant;
     bool dense_pack = false;   // no routed experts: none of the expert tiers, cache, pool or peers exist
     {
         std::string merr;
@@ -49,6 +50,20 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             (!dense_pack && (srcs.experts.empty() || srcs.experts_layout.empty()))) {
             return fatal_start_error(o.model + (dense_pack ? " lacks the dense, dense.index or hc8 section"
                                                            : " lacks the dense, dense.index, experts, experts.layout or hc8 section"));
+        }
+        if (!dense_pack) {
+            if (const char* ov = std::getenv("BASALT_EXPERTS_OVERRIDE"); ov != nullptr && ov[0] != '\0') {
+                const std::string bin_path = std::string(ov) + ".bin";
+                const std::string lay_path = std::string(ov) + ".layout";
+                uint64_t bin_sz = 0, lay_sz = 0;
+                if (!basalt::platform::file_size(bin_path, bin_sz) || bin_sz == 0 ||
+                    !basalt::platform::file_size(lay_path, lay_sz) || lay_sz == 0) {
+                    return fatal_start_error("BASALT_EXPERTS_OVERRIDE: missing or empty " + bin_path + " / " + lay_path);
+                }
+                srcs.experts = basalt::core::FileRange(bin_path, 0, bin_sz);
+                srcs.experts_layout = basalt::core::FileRange(lay_path, 0, lay_sz);
+                basalt::log::info("basalt experts", "using override %s (%.2f GiB)", ov, (double) bin_sz / (1024.0 * 1024.0 * 1024.0));
+            }
         }
         if (dense_pack && !srcs.experts.empty())
             return fatal_start_error(o.model + " is a dense model (no expert_count) and has an experts section");
@@ -265,6 +280,54 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         if (!layout_ok) {
             return fatal_start_error(err);
         }
+        if (!g0.dense()) {
+            const char* rq_env = std::getenv("BASALT_EXPERTS_QUANT");
+            const char* ov_env = std::getenv("BASALT_EXPERTS_OVERRIDE");
+            if (rq_env != nullptr && rq_env[0] != '\0' && (ov_env == nullptr || ov_env[0] == '\0')) {
+                const std::string rqm(rq_env);
+                int dst_gu = 0, dst_d = 0;
+                if (rqm == "q5k_q51" || rqm == "q5_k_q5_1" || rqm == "q5") { dst_gu = 13; dst_d = 7; }
+                else if (rqm == "q5k_q80" || rqm == "q5_k_q8_0") { dst_gu = 13; dst_d = 8; }
+                if (dst_gu != 0) {
+                    const auto& src_lay = basalt::kernels::cpu::expert_layout();
+                    bool all_q8 = src_lay.native && !src_lay.fmt.empty();
+                    for (const auto& f : src_lay.fmt)
+                        if (f.gu_type != 8 || f.up_type != 8 || f.d_type != 8) all_q8 = false;
+                    if (all_q8 && (g0.n_embd & 255) == 0 && (g0.n_ff & 31) == 0) {
+                        expert_requant.active = true;
+                        expert_requant.dst_gu = dst_gu;
+                        expert_requant.dst_d = dst_d;
+                        expert_requant.n_embd = g0.n_embd;
+                        expert_requant.n_ff = g0.n_ff;
+                        expert_requant.src_total = src_lay.total;
+                        expert_requant.src_layer_offsets = src_lay.offset;
+                        expert_requant.src_blob_bytes = src_lay.bytes;
+                        std::string syn = "# experts v7 (n_expert " + std::to_string(src_lay.n_expert) + ")\n";
+                        const uint64_t gu_row = (uint64_t) (g0.n_embd / 256) * 176ull;
+                        const uint64_t d_row = dst_d == 7 ? (uint64_t) (g0.n_ff / 32) * 24ull
+                                                          : (uint64_t) (g0.n_ff / 32) * 34ull;
+                        const uint64_t blob = 2ull * (uint64_t) g0.n_ff * gu_row + (uint64_t) g0.n_embd * d_row;
+                        uint64_t off = 0;
+                        for (int64_t l = 0; l < g0.n_layers; ++l) {
+                            syn += std::to_string(l) + " " + std::to_string(dst_gu) + " " + std::to_string(dst_d) +
+                                   " " + std::to_string(off) + " " + std::to_string(blob) + " " +
+                                   std::to_string(dst_gu) + "\n";
+                            off += blob * (uint64_t) src_lay.n_expert;
+                        }
+                        if (!basalt::kernels::cpu::expert_layout_load_text(syn, g0.n_layers, g0.n_expert, err,
+                                                                           g0.n_embd, g0.n_ff)) {
+                            return fatal_start_error(err);
+                        }
+                        if (!o.mmap_experts) o.mmap_experts = true;
+                        basalt::log::info("basalt experts", "on-load GPU requantization Q8_0/Q8_0 -> %s/%s (%.2f -> %.2f GiB)",
+                                          basalt::ggml_type_name((uint32_t) dst_gu),
+                                          basalt::ggml_type_name((uint32_t) dst_d),
+                                          (double) expert_requant.src_total / 1073741824.0,
+                                          (double) off / 1073741824.0);
+                    }
+                }
+            }
+        }
         // Every layer's formats must have GPU expert kernels and a prompt-path dequantizer, checked here, before
         // anything is allocated: an unsupported type would otherwise fail from inside the first verify window or leave
         // the prompt path's fp16 buffer unwritten.
@@ -346,6 +409,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     context.model_file = &model_file;
     context.pack_files = &pack_files;
     context.expert_files = &expert_files;
+    context.expert_requant = &expert_requant;
     context.peer_streamed_share = &peer_streamed_share;
     context.split_want = &split_want;
     context.split_cap = &split_cap;

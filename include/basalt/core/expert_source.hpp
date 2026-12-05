@@ -233,6 +233,17 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
 /// disk read; the first token's reads come off the disk and are the cold-path cost.
 ///
 /// IT IS NOT AN LRU, AN LFU OR A PREFETCHER: every read goes through the page cache.
+struct ExpertRequant {
+    bool active = false;
+    int dst_gu = 0;
+    int dst_d = 0;
+    int64_t n_embd = 0;
+    int64_t n_ff = 0;
+    uint64_t src_total = 0;
+    std::vector<uint64_t> src_layer_offsets;
+    std::vector<uint64_t> src_blob_bytes;
+};
+
 class FileExpertSource : public ExpertSource {
 public:
     FileExpertSource();
@@ -244,6 +255,8 @@ public:
     ///
     /// The size check is not a formality: a short file would fault at the END of a long sequence, and an over-long one
     /// means the file is not the one the geometry came from.  Refuses with the two numbers.
+    void set_requant(ExpertRequant r) { requant_ = std::move(r); }
+    const ExpertRequant& requant() const { return requant_; }
     bool open(const FileRange& experts, int64_t n_layers, int64_t n_expert, std::string& err);
     /// Pin a compact host mirror of experts absent from a fully filled static GPU cache. The mmap remains open as a
     /// fallback for later cache reloads. This is opt-in because the complement may still be a large allocation.
@@ -462,6 +475,7 @@ private:
     int64_t reads_ = 0;
     int fd_ = -1;
     std::string path_;   ///< the mapped file, which the bulk reads open unbuffered
+    ExpertRequant requant_;
 };
 
 // ================================ THE RESIDENT ARENA ================================

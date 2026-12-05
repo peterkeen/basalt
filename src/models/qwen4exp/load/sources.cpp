@@ -23,6 +23,8 @@ int sources(Context& context) {
     // pages, reported by `note()`.  A stale CUDA error left set by a failed `cudaHostRegister` would be read later by
     // `gr_read`'s launch check: see the note in `pinned.cu`.
     basalt::core::FileExpertSource src;
+    if (context.expert_requant != nullptr && context.expert_requant->active)
+        src.set_requant(*context.expert_requant);
     {   // the card, and whether this build has code for it (a binary built for other GPUs fails at its first kernel
         // otherwise, after the whole expert arena has loaded) - before the arena starts loading
         int dev = 0;

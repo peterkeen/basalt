@@ -11,6 +11,7 @@
 #include "basalt/platform/memory.hpp"
 #include "basalt/platform/system.hpp"
 #include "basalt/kernels/elementwise.hpp"
+#include "basalt/kernels/expert_requant.hpp"
 #include "basalt/kernels/quantize_act.hpp"
 
 #include <cuda_runtime.h>
@@ -241,20 +242,21 @@ bool FileExpertSource::open(const FileRange& experts, int64_t n_layers, int64_t 
     uint64_t fsize = 0;
     if (!platform::file_size(path, fsize)) { err = "FileExpertSource: cannot open " + path; return false; }
     // a whole file is exactly the experts; a section must be, and lie inside the file
+    const uint64_t file_want = requant_.active ? requant_.src_total : want;
     const uint64_t have = experts.bytes != 0 ? experts.bytes : fsize;
-    if (have != want || experts.offset > fsize || have > fsize - experts.offset) {
+    if (have != file_want || experts.offset > fsize || have > fsize - experts.offset) {
         char buf[400];
         std::snprintf(buf, sizeof buf,
                       "FileExpertSource: %s is %llu B but the loaded expert layout requires %llu B - this is not "
                       "the pack this geometry came from",
                       path.c_str(), (unsigned long long) have,
-                      (unsigned long long) want);
+                      (unsigned long long) file_want);
         err = buf;
         return false;
     }
     platform::MapOptions mo;
     mo.offset = experts.offset;
-    mo.bytes = want;
+    mo.bytes = file_want;
     mo.shared = true;
     std::string map_err;
     auto view_map = platform::MappedFile::open_ro(path, &map_err, mo);
@@ -270,7 +272,7 @@ bool FileExpertSource::open(const FileRange& experts, int64_t n_layers, int64_t 
     blobs_ = (int64_t) blob_count;
     n_layers_ = n_layers;
     n_expert_ = n_expert;
-    mapped_bytes_ = want;
+    mapped_bytes_ = file_want;
     layer_offsets_ = std::move(layer_offsets);
     layer_blob_bytes_ = std::move(layer_blob_bytes);
     return true;
@@ -397,11 +399,14 @@ bool FileExpertSource::read_blobs(const std::pair<int32_t, int32_t>* pairs, int6
                                  const BlobSink& sink, std::string& err) {
     // A blob copied out of the mapping leaves its pages in this process, so each one goes back to the OS as soon as
     // the sink has it: a fill of every expert must not leave the whole pack resident.
+    const auto disk_blob_bytes = [&](int64_t layer) -> uint64_t {
+        return requant_.active ? requant_.src_blob_bytes[(size_t) layer] : layer_blob_bytes_[(size_t) layer];
+    };
     const BlobSink drop_after = [&](int64_t i, int w, const uint8_t* blob, std::string& e) {
         if (!sink(i, w, blob, e)) return false;
         if (blob >= base_ && blob < base_ + mapped_bytes_)
             (void) basalt::platform::drop_mapped_view(base_, mapped_bytes_, (uint64_t) (blob - base_),
-                                                      layer_blob_bytes_[(size_t) pairs[i].first]);
+                                                      disk_blob_bytes(pairs[i].first));
         return true;
     };
     // With the compact RAM copy ready the experts are not read from the file, so there is nothing to give back.
@@ -417,7 +422,7 @@ bool FileExpertSource::read_blobs(const std::pair<int32_t, int32_t>* pairs, int6
             err = "read_blobs: invalid expert";
             return false;
         }
-        max_blob = std::max(max_blob, layer_blob_bytes_[(size_t) layer]);
+        max_blob = std::max(max_blob, disk_blob_bytes(layer));
     }
     constexpr uint64_t alignment = platform::DirectFile::alignment();
     if (max_blob > UINT32_MAX - 2 * alignment) return mapped_read();
@@ -457,7 +462,7 @@ bool FileExpertSource::read_blobs(const std::pair<int32_t, int32_t>* pairs, int6
         Stage& stage = stages[slot];
         stage.index = index;
         stage.prefix = (uint32_t) (pos & (alignment - 1));
-        stage.required = stage.prefix + (uint32_t) layer_blob_bytes_[(size_t) layer];
+        stage.required = stage.prefix + (uint32_t) disk_blob_bytes(layer);
         const uint32_t length = (uint32_t) (((uint64_t) stage.required + alignment - 1) & ~(alignment - 1));
         return file.submit(pos - stage.prefix, stage.data, length, (uint64_t) slot, err);
     };
@@ -514,10 +519,43 @@ bool fill_cache_slots(ExpertSource& src, ExpertCache& cache, int device, const s
         return false;
     }
     const auto& lay = basalt::kernels::cpu::expert_layout();
+    const auto* fsrc = dynamic_cast<const FileExpertSource*>(&src);
+    const bool do_requant = fsrc != nullptr && fsrc->requant().active;
+    std::vector<void*> rq_dev((size_t) ExpertSource::kBlobReaders, nullptr);
+    struct FreeRq {
+        std::vector<void*>& v;
+        ~FreeRq() { for (void* p : v) if (p) cudaFree(p); }
+    } free_rq{rq_dev};
+    if (do_requant) {
+        uint64_t max_src = 0;
+        for (uint64_t b : fsrc->requant().src_blob_bytes) max_src = std::max(max_src, b);
+        for (void*& p : rq_dev) {
+            if (cudaMalloc(&p, (size_t) max_src) != cudaSuccess) {
+                err = "cache fill: cannot allocate GPU requant staging buffer";
+                cudaSetDevice(prev);
+                return false;
+            }
+        }
+    }
     const bool done = src.read_blobs(pairs, n, [&](int64_t i, int w, const uint8_t* blob, std::string& e) {
         if (cudaSetDevice(device) != cudaSuccess) { e = "cannot select the device for the cache fill"; return false; }
         const int64_t bytes = (int64_t) lay.blob_bytes(pairs[i].first);
-        if (!cache.fill_slot(slots[i], blob, streams[(size_t) w], e, bytes)) return false;
+        if (do_requant) {
+            const auto& rq = fsrc->requant();
+            const uint64_t src_bytes = rq.src_blob_bytes[(size_t) pairs[i].first];
+            uint8_t* dst = cache.device_slot(slots[i]);
+            if (dst == nullptr) { e = "cache fill: invalid device slot"; return false; }
+            if (cudaMemcpyAsync(rq_dev[(size_t) w], blob, (size_t) src_bytes, cudaMemcpyHostToDevice,
+                                streams[(size_t) w]) != cudaSuccess ||
+                !basalt::kernels::q8_0_expert_requant(rq_dev[(size_t) w], dst, rq.n_embd, rq.n_ff, rq.dst_gu, rq.dst_d,
+                                                      streams[(size_t) w])) {
+                e = "cache fill: GPU expert requantization failed";
+                return false;
+            }
+            cache.mark_filled();
+        } else if (!cache.fill_slot(slots[i], blob, streams[(size_t) w], e, bytes)) {
+            return false;
+        }
         const cudaError_t sync = cudaStreamSynchronize(streams[(size_t) w]);   // the staging buffer is reused next
         if (sync != cudaSuccess) { e = std::string("cache fill: ") + cudaGetErrorString(sync); return false; }
         if (on_bytes) on_bytes((uint64_t) bytes);
@@ -569,6 +607,7 @@ bool FileExpertSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
 }
 
 bool FileExpertSource::file_extent(int64_t layer, int64_t expert, int& fd, uint64_t& offset) const {
+    if (requant_.active) return false;
     const uint8_t* b = mapped_blob(layer, expert);
     if (b == nullptr || fd_ < 0) return false;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
@@ -583,11 +622,13 @@ bool FileExpertSource::file_extent(int64_t layer, int64_t expert, int& fd, uint6
 const uint8_t* FileExpertSource::mapped_blob(int64_t layer, int64_t expert) const {
     if (base_ == nullptr || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return nullptr;
     const size_t i = (size_t) layer;
-    if (i >= layer_offsets_.size() || i >= layer_blob_bytes_.size()) return nullptr;
-    const uint64_t blob_bytes = layer_blob_bytes_[i];
+    const auto& lo = requant_.active ? requant_.src_layer_offsets : layer_offsets_;
+    const auto& lb = requant_.active ? requant_.src_blob_bytes : layer_blob_bytes_;
+    if (i >= lo.size() || i >= lb.size()) return nullptr;
+    const uint64_t blob_bytes = lb[i];
     if (blob_bytes == 0 || (uint64_t) expert > std::numeric_limits<uint64_t>::max() / blob_bytes) return nullptr;
     const uint64_t expert_offset = (uint64_t) expert * blob_bytes;
-    const uint64_t layer_offset = layer_offsets_[i];
+    const uint64_t layer_offset = lo[i];
     if (layer_offset > mapped_bytes_ || expert_offset > mapped_bytes_ - layer_offset) return nullptr;
     const uint64_t offset = layer_offset + expert_offset;
     if (blob_bytes > mapped_bytes_ - offset) return nullptr;
@@ -701,6 +742,7 @@ bool FileExpertSource::pin_cache_complement(
         lend_from_slot = -1;
     }
 
+    if (requant_.active && budget_bytes == 0 && n_slots > 0) lend_from_slot = 0;
     const bool lend = lend_from_slot >= 0 && lend_from_slot < n_slots;
     uint64_t budget = std::numeric_limits<uint64_t>::max();
     if (bytes > 0 || lend) {
@@ -859,53 +901,163 @@ bool FileExpertSource::pin_cache_complement(
     LoadProgress progress("ram", progress_total);
     // Experts are read straight into the arena with unbuffered reads, so the file cache neither copies them nor
     // evicts anything; ranges that are not block-aligned, or a file system without unbuffered reads, take the mapped copy.
-    RamGrid grid;
-    grid.n_layers = n_layers_;
-    grid.n_expert = n_expert_;
-    grid.file_base = file_off_;
-    grid.layer_offset.assign(layer_offsets_.begin(), layer_offsets_.end());
-    grid.blob_bytes.assign(layer_blob_bytes_.begin(), layer_blob_bytes_.end());
     const auto copy_t0 = std::chrono::steady_clock::now();
-    RamLoad load;
-    load.fd = fd_;
-    load.unbuffered = bytes > 0;
-    load.threads = (int) std::max<int64_t>(1, std::min<int64_t>(6, n_layers_));
-    load.progress = &progress;
-    load.groups = ram_arena_runs(grid, (uint8_t*) host, offsets, kNoComplement, on_gpu);
-    load.read_ahead = [&](int64_t layer, const std::vector<RamRun>& runs) {
-        std::vector<std::pair<int32_t, int32_t>> ahead;
-        for (const RamRun& r : runs)
-            for (int64_t k = 0; k < r.count; ++k) ahead.emplace_back((int32_t) layer, (int32_t) (r.first + k));
-        (void) advise_pairs(ahead.data(), (int64_t) ahead.size());
-    };
-    load.fallback = [&](int64_t layer, const RamRun& r, uint64_t done, std::string& e) {
-        for (int64_t k = (int64_t) (done / r.blob_bytes); k < r.count; ++k)
-            if (!copy_from_files(layer, r.first + k, r.dst + (size_t) k * (size_t) r.blob_bytes)) {
-                e = "FileExpertSource: invalid blob bounds while building the cache complement";
-                return false;
-            }
-        return true;
-    };
-    load.after_group = [&](int64_t layer, int64_t done, uint64_t copied, bool mapped_used, std::string& e) {
-        if (mapped_used) {   // the layer's pages are not kept in the file cache once copied
-            const uint64_t layer_offset = layer_offsets_[(size_t) layer];
-            const uint64_t layer_bytes = layer_blob_bytes_[(size_t) layer] * (uint64_t) n_expert_;
-            if (!basalt::platform::drop_mapped_view(base_, mapped_bytes_, layer_offset, layer_bytes)) {
-                e = "FileExpertSource: could not release mapped expert layer " + std::to_string(layer);
-                return false;
-            }
-            basalt::platform::advise_dontneed(fd_, file_off_ + layer_offset, layer_bytes);
-        }
-        if (done % 8 == 0 || done == n_layers_)
-            basalt::log::info("basalt", "FileExpertSource: copied cache complement through layer %lld/%lld (%.2f GiB, %.0f s)",
-                         (long long) done, (long long) n_layers_, (double) copied / 1073741824.0,
-                         std::chrono::duration<double>(std::chrono::steady_clock::now() - copy_t0).count());
-        return true;
-    };
     RamLoadStats read;
-    if (!read_ram_runs(load, read, err)) {
-        release();
-        return false;
+    if (requant_.active) {
+        // Phase 1: copy lendable experts already converted in VRAM cache directly D2H (zero NVMe read / zero requant).
+        const auto lend_t0 = std::chrono::steady_clock::now();
+        uint64_t max_src = 0, max_dst = 0;
+        for (uint64_t b : requant_.src_blob_bytes) max_src = std::max(max_src, b);
+        for (uint64_t b : layer_blob_bytes_) max_dst = std::max(max_dst, b);
+        std::vector<cudaStream_t> streams((size_t) kBlobReaders, nullptr);
+        std::vector<void*> dev_in((size_t) kBlobReaders, nullptr);
+        std::vector<void*> dev_out((size_t) kBlobReaders, nullptr);
+        std::vector<uint8_t*> host_out((size_t) kBlobReaders, nullptr);
+        auto cleanup_rq = [&]() {
+            for (cudaStream_t s : streams) if (s) cudaStreamDestroy(s);
+            for (void* p : dev_in) if (p) cudaFree(p);
+            for (void* p : dev_out) if (p) cudaFree(p);
+            for (uint8_t* p : host_out) if (p) cudaFreeHost(p);
+        };
+        bool rq_ok = true;
+        for (int w = 0; w < kBlobReaders && rq_ok; ++w) {
+            rq_ok = cudaStreamCreateWithFlags(&streams[(size_t) w], cudaStreamNonBlocking) == cudaSuccess &&
+                    cudaMalloc(&dev_in[(size_t) w], (size_t) max_src) == cudaSuccess &&
+                    cudaMalloc(&dev_out[(size_t) w], (size_t) max_dst) == cudaSuccess &&
+                    (pinned_ok || cudaHostAlloc((void**) &host_out[(size_t) w], (size_t) max_dst, cudaHostAllocDefault) == cudaSuccess);
+        }
+        if (!rq_ok) {
+            cleanup_rq();
+            err = "FileExpertSource: cannot allocate GPU staging buffers for requantized complement";
+            release();
+            return false;
+        }
+        uint64_t lend_bytes = 0;
+        int lend_w = 0;
+        for (int64_t layer = 0; layer < n_layers_ && rq_ok; ++layer) {
+            for (int64_t expert = 0; expert < n_expert_ && rq_ok; ++expert) {
+                const size_t idx = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+                if (offsets[idx] == kNoComplement || !on_gpu[idx]) continue;
+                const int32_t slot = cache.slot_of(layer, expert);
+                const uint8_t* dev_slot = cache.device_slot(slot);
+                const uint64_t dst_bytes = layer_blob_bytes_[(size_t) layer];
+                if (dev_slot == nullptr) { rq_ok = false; break; }
+                if (pinned_ok) {
+                    rq_ok = cudaMemcpyAsync((uint8_t*) host + offsets[idx], dev_slot, (size_t) dst_bytes,
+                                            cudaMemcpyDeviceToHost, streams[(size_t) lend_w]) == cudaSuccess;
+                    lend_w = (lend_w + 1) % kBlobReaders;
+                } else {
+                    rq_ok = cudaMemcpyAsync(host_out[0], dev_slot, (size_t) dst_bytes, cudaMemcpyDeviceToHost,
+                                            streams[0]) == cudaSuccess &&
+                            cudaStreamSynchronize(streams[0]) == cudaSuccess;
+                    if (rq_ok) std::memcpy((uint8_t*) host + offsets[idx], host_out[0], (size_t) dst_bytes);
+                }
+                lend_bytes += dst_bytes;
+            }
+        }
+        for (int w = 0; w < kBlobReaders && rq_ok; ++w)
+            rq_ok = cudaStreamSynchronize(streams[(size_t) w]) == cudaSuccess;
+        const double lend_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - lend_t0).count();
+        if (!rq_ok) {
+            cleanup_rq();
+            err = "FileExpertSource: D2H copy of lendable VRAM experts failed";
+            release();
+            return false;
+        }
+        // Phase 2: stream remaining RAM-only experts sequentially from pack -> GPU requant -> RAM complement.
+        std::vector<std::pair<int32_t, int32_t>> pairs;
+        std::vector<uint64_t> dst_offs;
+        pairs.reserve((size_t) (n_layers_ * n_expert_));
+        dst_offs.reserve((size_t) (n_layers_ * n_expert_));
+        for (int64_t layer = 0; layer < n_layers_; ++layer) {
+            for (int64_t expert = 0; expert < n_expert_; ++expert) {
+                const size_t idx = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+                if (offsets[idx] == kNoComplement || on_gpu[idx]) continue;
+                pairs.emplace_back((int32_t) layer, (int32_t) expert);
+                dst_offs.push_back(offsets[idx]);
+            }
+        }
+        uint64_t rq_src_copied = 0;
+        const bool ok_rq = pairs.empty() || read_blobs(pairs.data(), (int64_t) pairs.size(),
+            [&](int64_t i, int w, const uint8_t* raw_blob, std::string& e) {
+                const int64_t layer = pairs[(size_t) i].first;
+                const uint64_t src_bytes = requant_.src_blob_bytes[(size_t) layer];
+                const uint64_t dst_bytes = layer_blob_bytes_[(size_t) layer];
+                const uint64_t doff = dst_offs[(size_t) i];
+                void* d2h_dst = pinned_ok ? (void*) ((uint8_t*) host + doff) : (void*) host_out[(size_t) w];
+                if (cudaMemcpyAsync(dev_in[(size_t) w], raw_blob, (size_t) src_bytes, cudaMemcpyHostToDevice,
+                                    streams[(size_t) w]) != cudaSuccess ||
+                    !basalt::kernels::q8_0_expert_requant(dev_in[(size_t) w], dev_out[(size_t) w],
+                                                          requant_.n_embd, requant_.n_ff, requant_.dst_gu,
+                                                          requant_.dst_d, streams[(size_t) w]) ||
+                    cudaMemcpyAsync(d2h_dst, dev_out[(size_t) w], (size_t) dst_bytes, cudaMemcpyDeviceToHost,
+                                    streams[(size_t) w]) != cudaSuccess ||
+                    cudaStreamSynchronize(streams[(size_t) w]) != cudaSuccess) {
+                    e = "FileExpertSource: GPU requantization of cache complement failed";
+                    return false;
+                }
+                if (!pinned_ok) std::memcpy((uint8_t*) host + doff, host_out[(size_t) w], (size_t) dst_bytes);
+                rq_src_copied += src_bytes;
+                progress.add(dst_bytes);
+                return true;
+            }, err);
+        cleanup_rq();
+        if (!ok_rq) {
+            release();
+            return false;
+        }
+        read.copied = rq_src_copied + lend_bytes;
+        read.unbuffered = rq_src_copied;
+        basalt::log::info("basalt", "FileExpertSource: GPU requantized complement (%zu experts, %.2f GiB src -> RAM; "
+                          "%.2f GiB lend D2H in %.2f s)",
+                          pairs.size(), (double) rq_src_copied / 1073741824.0, (double) lend_bytes / 1073741824.0, lend_s);
+    } else {
+        RamGrid grid;
+        grid.n_layers = n_layers_;
+        grid.n_expert = n_expert_;
+        grid.file_base = file_off_;
+        grid.layer_offset.assign(layer_offsets_.begin(), layer_offsets_.end());
+        grid.blob_bytes.assign(layer_blob_bytes_.begin(), layer_blob_bytes_.end());
+        RamLoad load;
+        load.fd = fd_;
+        load.unbuffered = bytes > 0;
+        load.threads = (int) std::max<int64_t>(1, std::min<int64_t>(6, n_layers_));
+        load.progress = &progress;
+        load.groups = ram_arena_runs(grid, (uint8_t*) host, offsets, kNoComplement, on_gpu);
+        load.read_ahead = [&](int64_t layer, const std::vector<RamRun>& runs) {
+            std::vector<std::pair<int32_t, int32_t>> ahead;
+            for (const RamRun& r : runs)
+                for (int64_t k = 0; k < r.count; ++k) ahead.emplace_back((int32_t) layer, (int32_t) (r.first + k));
+            (void) advise_pairs(ahead.data(), (int64_t) ahead.size());
+        };
+        load.fallback = [&](int64_t layer, const RamRun& r, uint64_t done, std::string& e) {
+            for (int64_t k = (int64_t) (done / r.blob_bytes); k < r.count; ++k)
+                if (!copy_from_files(layer, r.first + k, r.dst + (size_t) k * (size_t) r.blob_bytes)) {
+                    e = "FileExpertSource: invalid blob bounds while building the cache complement";
+                    return false;
+                }
+            return true;
+        };
+        load.after_group = [&](int64_t layer, int64_t done, uint64_t copied, bool mapped_used, std::string& e) {
+            if (mapped_used) {   // the layer's pages are not kept in the file cache once copied
+                const uint64_t layer_offset = layer_offsets_[(size_t) layer];
+                const uint64_t layer_bytes = layer_blob_bytes_[(size_t) layer] * (uint64_t) n_expert_;
+                if (!basalt::platform::drop_mapped_view(base_, mapped_bytes_, layer_offset, layer_bytes)) {
+                    e = "FileExpertSource: could not release mapped expert layer " + std::to_string(layer);
+                    return false;
+                }
+                basalt::platform::advise_dontneed(fd_, file_off_ + layer_offset, layer_bytes);
+            }
+            if (done % 8 == 0 || done == n_layers_)
+                basalt::log::info("basalt", "FileExpertSource: copied cache complement through layer %lld/%lld (%.2f GiB, %.0f s)",
+                             (long long) done, (long long) n_layers_, (double) copied / 1073741824.0,
+                             std::chrono::duration<double>(std::chrono::steady_clock::now() - copy_t0).count());
+            return true;
+        };
+        if (!read_ram_runs(load, read, err)) {
+            release();
+            return false;
+        }
     }
     const double read_done_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - copy_t0).count();
     if (register_after) {
@@ -1428,6 +1580,11 @@ const uint8_t* FileExpertSource::blob(int64_t layer, int64_t expert) {
         }
     }
     if (from_files) {
+        if (requant_.active && complement_ready_) {
+            basalt::log::error("basalt", "FileExpertSource: refused raw file fallback for requantized expert (%lld, %lld)",
+                               (long long) layer, (long long) expert);
+            return nullptr;
+        }
         result = mapped_blob(layer, expert);
         if (result != nullptr)
             file_read_bytes_.fetch_add(layer_blob_bytes_[(size_t) layer], std::memory_order_relaxed);
