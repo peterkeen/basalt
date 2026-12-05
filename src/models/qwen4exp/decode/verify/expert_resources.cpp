@@ -212,9 +212,10 @@ bool Verifier::dm_init(std::string& err) {
         (int) std::min<int64_t>(kDmStageMax, (int64_t) (kStagingBlobs * (int64_t) lay.max_blob) / stride);
     if (stage && stage_slots >= 1) {
         // per layer: the pool's experts after its doorbell, the staged ones after the copy, their own launches and
-        // the combine's wait for them
-        constexpr double kPoolBytesPerUs = 45e3, kLinkBytesPerUs = 18e3, kPoolFixUs = 15.0, kStageFixUs = 35.0;
-        const double cpu_us = (double) blob / kPoolBytesPerUs, link_us = (double) blob / kLinkBytesPerUs;
+        // the combine's wait for them.  Scale the probed DMA rate by 0.85 to account for SM-copy + GEMV overlap.
+        constexpr double kPoolBytesPerUs = 45e3, kPoolFixUs = 15.0, kStageFixUs = 35.0;
+        const double link_bytes_per_us = link_gbps_ > 0.0 ? std::clamp(link_gbps_ * 0.85, 4.0, 64.0) * 1e3 : 18e3;
+        const double cpu_us = (double) blob / kPoolBytesPerUs, link_us = (double) blob / link_bytes_per_us;
         std::vector<int32_t> kt((size_t) kDmCap + 1, 0);
         for (int m = 1; m <= kDmCap; ++m) {
             double best = kPoolFixUs + m * cpu_us;
