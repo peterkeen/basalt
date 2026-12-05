@@ -42,63 +42,157 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
     const auto t_files = std::chrono::steady_clock::now();
     // the draft layer's dense weights and experts, as one load phase
     std::optional<LoadProgress> progress;
+    const int qmode = mtp_quant_mode();
+    const bool quant_experts = qmode != 0 && files.expert_gu_type == 30 && files.expert_up_type == 30 &&
+                               files.expert_d_type == 30;
+    const uint64_t src_expert_blob = expert_blob_bytes_;
+    uint64_t dst_expert_blob = src_expert_blob;
+    if (quant_experts) {
+        MtpFiles eff = files;
+        eff.expert_gu_type = eff.expert_up_type = eff.expert_d_type = qmode;
+        dst_expert_blob = mtp_expert_blob_bytes(eff, g.n_embd, g.n_ff);
+    }
     // ---- the index and the dense weights
     {
         if (!parse_index(files.index, tensors_, err)) return false;
         std::vector<uint8_t> blob;
         if (!read_file(files.dense, blob)) { err = "mtp: cannot read " + files.dense.path; return false; }
-        if (basalt::kernels::hc8_only()) {   // the hyper-connection matrices as 8-bit copies only: out of the blob
-            std::vector<uint8_t> kept;
-            size_t staged = 0;
-            for (Tensor& t : tensors_) {
-                if (t.off + t.bytes > blob.size()) { err = "mtp: the dense index names bytes past the dense section: " + t.name; return false; }
-                const bool hc = is_hc8_matrix(t);
-                if (hc) {   // the 8-bit copy from the model file's table
-                    t.dev = hc8_table_adopt("mtp." + t.name, nullptr, (int) t.rows, (int) t.cols);
-                    if (t.dev == nullptr) { err = "mtp: no 8-bit copy of " + t.name; return false; }
-                    staged += t.bytes;
-                    continue;
-                }
-                const size_t off = (kept.size() + 255) & ~(size_t) 255;
-                kept.resize(off + t.bytes);
-                std::memcpy(kept.data() + off, blob.data() + t.off, t.bytes);
-                t.off = off;
+        size_t staged_hc8 = 0, saved_q8 = 0;
+        uint64_t dense_total = 0;
+        std::vector<uint64_t> src_offs(tensors_.size(), 0);
+        std::vector<uint64_t> src_bytes(tensors_.size(), 0);
+        std::vector<bool> do_q8(tensors_.size(), false);
+        for (size_t i = 0; i < tensors_.size(); ++i) {
+            Tensor& t = tensors_[i];
+            if (t.off + t.bytes > blob.size()) {
+                err = "mtp: the dense index names bytes past the dense section: " + t.name;
+                return false;
             }
-            blob.swap(kept);
-            basalt::log::info("basalt hc8", "the draft layer's hyper-connection matrices as 8-bit copies only (%.1f MiB "
-                                 "of bf16 left out)", (double) staged / 1048576.0);
+            src_offs[i] = t.off;
+            src_bytes[i] = t.bytes;
+            if (basalt::kernels::hc8_only() && is_hc8_matrix(t)) {
+                t.dev = hc8_table_adopt("mtp." + t.name, nullptr, (int) t.rows, (int) t.cols);
+                if (t.dev == nullptr) { err = "mtp: no 8-bit copy of " + t.name; return false; }
+                staged_hc8 += t.bytes;
+                continue;
+            }
+            const bool q8t = mtp_quant_dense_tensor(t.name, t.kind, t.cols);
+            do_q8[i] = q8t;
+            const uint64_t b = q8t ? (uint64_t) t.rows * (uint64_t) (t.cols / 32) * 34ull : t.bytes;
+            if (q8t) saved_q8 += t.bytes - b;
+            const uint64_t off = (dense_total + 255) & ~(uint64_t) 255;
+            t.off = off;
+            t.bytes = b;
+            if (q8t) t.kind = "q8_0";
+            dense_total = off + b;
         }
-        const cudaError_t alloc = cudaMalloc((void**) &dense_, blob.size());
+        if (staged_hc8 > 0) {
+            basalt::log::info("basalt hc8", "the draft layer's hyper-connection matrices as 8-bit copies only (%.1f MiB "
+                                 "of bf16 left out)", (double) staged_hc8 / 1048576.0);
+        }
+        const cudaError_t alloc = cudaMalloc((void**) &dense_, dense_total);
         if (alloc != cudaSuccess) {
             size_t free_bytes = 0, total_bytes = 0;
             const cudaError_t info = cudaMemGetInfo(&free_bytes, &total_bytes);
             err = "mtp: dense weights allocation failed (" + std::string(cudaGetErrorString(alloc)) +
-                  "), requested " + std::to_string(blob.size() >> 20) + " MiB, CUDA0 free " +
+                  "), requested " + std::to_string(dense_total >> 20) + " MiB, CUDA0 free " +
                   (info == cudaSuccess ? std::to_string(free_bytes >> 20) + " MiB" : "unknown");
             return false;
         }
-        progress.emplace(LoadProgress::cuda(device_), blob.size() + (uint64_t) g.n_expert * expert_blob_bytes_);
-        cudaMemcpy(dense_, blob.data(), blob.size(), cudaMemcpyHostToDevice);
-        progress->add(blob.size());
-        vram_ += blob.size();
-        dense_bytes_ = blob.size();
+        progress.emplace(LoadProgress::cuda(device_), dense_total + (uint64_t) g.n_expert * dst_expert_blob);
+        void* qstage = nullptr;
+        uint64_t qstage_cap = 0;
+        for (size_t i = 0; i < tensors_.size(); ++i) {
+            const Tensor& t = tensors_[i];
+            if (t.dev != nullptr) continue;
+            if (do_q8[i]) {
+                if (src_bytes[i] > qstage_cap) {
+                    if (qstage) cudaFree(qstage);
+                    qstage = nullptr;
+                    qstage_cap = 0;
+                    if (cudaMalloc(&qstage, src_bytes[i]) != cudaSuccess) {
+                        err = "mtp: staging buffer for Q8_0 dense quantization failed";
+                        return false;
+                    }
+                    qstage_cap = src_bytes[i];
+                }
+                if (cudaMemcpy(qstage, blob.data() + src_offs[i], src_bytes[i], cudaMemcpyHostToDevice) != cudaSuccess ||
+                    !basalt::kernels::bf16_to_q8_0((const uint16_t*) qstage, dense_ + t.off, t.rows * t.cols, nullptr) ||
+                    cudaDeviceSynchronize() != cudaSuccess) {
+                    if (qstage) cudaFree(qstage);
+                    err = "mtp: Q8_0 quantization failed for " + t.name;
+                    return false;
+                }
+            } else if (cudaMemcpy(dense_ + t.off, blob.data() + src_offs[i], t.bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                if (qstage) cudaFree(qstage);
+                err = "mtp: dense upload failed for " + t.name;
+                return false;
+            }
+        }
+        if (qstage) cudaFree(qstage);
+        if (saved_q8 > 0) {
+            basalt::log::info("basalt mtp", "quantized BF16 draft dense projections -> Q8_0 (saved %.1f MiB VRAM)",
+                              (double) saved_q8 / 1048576.0);
+        }
+        progress->add(dense_total);
+        vram_ += dense_total;
+        dense_bytes_ = dense_total;
     }
     // ---- the routed experts, one blob each
     {
-        const uint64_t bytes = (uint64_t) g.n_expert * expert_blob_bytes_;
-        if (files.experts.empty() || !files.experts.exists() || files.experts.size() < bytes) {
+        const uint64_t src_bytes = (uint64_t) g.n_expert * src_expert_blob;
+        const uint64_t dst_bytes = (uint64_t) g.n_expert * dst_expert_blob;
+        if (files.experts.empty() || !files.experts.exists() || files.experts.size() < src_bytes) {
             err = "mtp: " + files.experts.path + " is missing or shorter than the draft layer's experts";
             return false;
         }
-        if (cudaMalloc((void**) &experts_, bytes) != cudaSuccess) { err = "mtp: the draft layer's experts do not fit in VRAM"; return false; }
+        if (cudaMalloc((void**) &experts_, dst_bytes) != cudaSuccess) { err = "mtp: the draft layer's experts do not fit in VRAM"; return false; }
         std::string upload_err;
-        if (!DirectUploader().upload(files.experts.path, files.experts.offset, bytes, experts_, upload_err)) {
-            err = "mtp: cannot read the experts section: " + upload_err;
-            return false;
+        if (quant_experts) {
+            const int64_t chunk = std::min<int64_t>(16, g.n_expert);
+            void* stage = nullptr;
+            if (cudaMalloc(&stage, (uint64_t) chunk * src_expert_blob) != cudaSuccess) {
+                err = "mtp: staging buffer for expert quantization failed";
+                return false;
+            }
+            DirectUploader uploader;
+            for (int64_t e0 = 0; e0 < g.n_expert; e0 += chunk) {
+                const int64_t cnt = std::min<int64_t>(chunk, g.n_expert - e0);
+                const uint64_t sb = (uint64_t) cnt * src_expert_blob;
+                if (!uploader.upload(files.experts.path, files.experts.offset + (uint64_t) e0 * src_expert_blob, sb,
+                                     stage, upload_err)) {
+                    cudaFree(stage);
+                    err = "mtp: cannot read the experts section: " + upload_err;
+                    return false;
+                }
+                const int64_t nelems = (int64_t) (sb / 2);
+                const bool qok = qmode == 8
+                                     ? basalt::kernels::bf16_to_q8_0((const uint16_t*) stage,
+                                                                     experts_ + (uint64_t) e0 * dst_expert_blob, nelems, nullptr)
+                                     : basalt::kernels::bf16_to_q5_0((const uint16_t*) stage,
+                                                                     experts_ + (uint64_t) e0 * dst_expert_blob, nelems, nullptr);
+                if (!qok || cudaDeviceSynchronize() != cudaSuccess) {
+                    cudaFree(stage);
+                    err = "mtp: expert on-load quantization failed";
+                    return false;
+                }
+                progress->add((uint64_t) cnt * dst_expert_blob);
+            }
+            cudaFree(stage);
+            expert_gu_type_ = expert_up_type_ = expert_d_type_ = qmode;
+            expert_blob_bytes_ = dst_expert_blob;
+            basalt::log::info("basalt mtp", "quantized %lld BF16 draft experts -> %s (%.0f MiB, saved %.0f MiB VRAM)",
+                              (long long) g.n_expert, qmode == 8 ? "Q8_0" : "Q5_0",
+                              (double) dst_bytes / 1048576.0, (double) (src_bytes - dst_bytes) / 1048576.0);
+        } else {
+            if (!DirectUploader().upload(files.experts.path, files.experts.offset, src_bytes, experts_, upload_err)) {
+                err = "mtp: cannot read the experts section: " + upload_err;
+                return false;
+            }
+            progress->add(dst_bytes);
         }
-        progress->add(bytes);
         progress->finish();
-        vram_ += bytes;
+        vram_ += dst_bytes;
     }
     const char* required[] = {"fc_embedding.weight", "fc_hidden.weight", "self_attn.q_proj.weight", "self_attn.k_proj.weight",
                               "self_attn.v_proj.weight", "self_attn.o_proj.weight", "mlp.shared_expert.gate_proj.weight",

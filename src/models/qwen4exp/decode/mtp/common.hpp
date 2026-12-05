@@ -21,6 +21,7 @@
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include "basalt/models/qwen4exp/kernels/gr.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
+#include "basalt/models/qwen4exp/kernels/bf16_quant.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
 #include "basalt/models/qwen4exp/kernels/native_moe.hpp"
@@ -80,5 +81,7 @@ double ms_since(Clock::time_point t);
 basalt::kernels::QsaShapes shapes_of(const ModelGeometry& g);
 bool read_file(const FileRange& r, std::vector<uint8_t>& out);
 uint64_t mtp_expert_blob_bytes(const MtpFiles& files, int64_t n_embd, int64_t n_ff);
+int mtp_quant_mode();
+bool mtp_quant_dense_tensor(const std::string& name, const std::string& kind, int64_t cols);
 
 }

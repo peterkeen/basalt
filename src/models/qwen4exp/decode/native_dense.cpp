@@ -6,6 +6,8 @@
 #include "basalt/core/weights.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/models/qwen4exp/kernels/bf16_quant.hpp"
+#include "basalt/log.hpp"
 #include "basalt/platform/memory.hpp"
 
 #include <cuda_runtime.h>
@@ -38,6 +40,34 @@ bool eligible(const basalt::TensorInfo& tensor, bool include_ple_key) {
         ".ffn_gate.weight", ".ffn_up.weight", ".ffn_down.weight"};   // (the last three: a dense model's feed-forward)
     for (const char* suffix : suffixes) if (name.ends_with(suffix)) return true;
     return false;
+}
+int dense_quant_target(const std::string& name, int src_type) {
+    if (src_type != 30 || name == "blk.1.ple_key.weight") return src_type;
+    static const std::string mode = [] {
+        const char* env = std::getenv("BASALT_DENSE_QUANT");
+        return env && env[0] ? std::string(env) : std::string();
+    }();
+    if (mode.empty() || mode == "0" || mode == "bf16") return src_type;
+    const bool is_sh = name.find("_shexp.weight") != std::string::npos;
+    const bool is_gdn = name.ends_with(".attn_qkv.weight") || name.ends_with(".attn_gate.weight") ||
+                        name.ends_with(".ssm_out.weight");
+    const bool is_qsa = name.ends_with(".attn_q.weight") || name.ends_with(".attn_k.weight") ||
+                        name.ends_with(".attn_v.weight") || name.ends_with(".attn_output.weight");
+    const bool is_down = name.ends_with(".ssm_out.weight") || name.ends_with(".attn_output.weight") ||
+                         name.ends_with(".ffn_down_shexp.weight");
+    const int blk = name.rfind("blk.", 0) == 0 ? std::atoi(name.c_str() + 4) : -1;
+    if (mode == "q8_0" || mode == "q8" || mode == "1") return 8;
+    if (mode == "q8_0_attn") return is_sh ? src_type : 8;
+    if (mode == "q8_0_shexp") return is_sh ? 8 : src_type;
+    if (mode == "q8_0_gdn") return is_gdn ? 8 : src_type;
+    if (mode == "q8_0_qsa") return is_qsa ? 8 : src_type;
+    if (mode == "q8_0_no_edge") return (blk == 0 || blk == 39) ? src_type : 8;
+    if (mode == "q8_0_no_down") return is_down ? src_type : 8;
+    if (mode == "q8_0_no_ssm_out") return name.ends_with(".ssm_out.weight") ? src_type : 8;
+    if (mode == "q8_0_no_qsa_out") return name.ends_with(".attn_output.weight") ? src_type : 8;
+    if (mode == "q8_0_no_qsa") return is_qsa ? src_type : 8;
+    if (mode == "q5_0" || mode == "q5") return 6;
+    return src_type;
 }
 struct DeviceFree { void operator()(void* p) const { if (p) cudaFree(p); } };
 using DevicePtr = std::unique_ptr<void, DeviceFree>;
@@ -84,7 +114,8 @@ bool NativeDense::plan_bytes(const std::vector<std::string>& shards, bool includ
                 if (!basalt::kernels::native_mmvq_supported(tensor.type) || tensor.shape.size() != 2 ||
                     tensor.shape[0] == 0 || tensor.shape[0] > INT_MAX || tensor.shape[1] == 0 || tensor.shape[1] > INT_MAX)
                     continue;
-                out += basalt::kernels::native_mmvq_weight_bytes(tensor.type, (int) tensor.shape[0],
+                const int dst_type = dense_quant_target(tensor.name, tensor.type);
+                out += basalt::kernels::native_mmvq_weight_bytes(dst_type, (int) tensor.shape[0],
                                                                  (int) tensor.shape[1]);
             }
         }
@@ -107,7 +138,8 @@ bool NativeDense::plan_bytes_by_layer(const std::vector<std::string>& shards, bo
                     tensor.shape.size() != 2 || tensor.shape[0] == 0 || tensor.shape[0] > INT_MAX ||
                     tensor.shape[1] == 0 || tensor.shape[1] > INT_MAX)
                     continue;
-                const uint64_t bytes = basalt::kernels::native_mmvq_weight_bytes(tensor.type, (int) tensor.shape[0],
+                const int dst_type = dense_quant_target(tensor.name, tensor.type);
+                const uint64_t bytes = basalt::kernels::native_mmvq_weight_bytes(dst_type, (int) tensor.shape[0],
                                                                                  (int) tensor.shape[1]);
                 const long l = std::strtol(tensor.name.c_str() + 4, nullptr, 10);
                 if (tensor.name.find("ple") == std::string::npos && l >= 0 && l < n_layers) per_layer[(size_t) l] += bytes;
@@ -179,6 +211,9 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         uint64_t slab_used = 0;
         int max_in = 0;
         uint64_t total = 0;
+        uint64_t quant_count = 0, quant_saved = 0;
+        DevicePtr qstage;
+        uint64_t qstage_cap = 0;
         uint64_t split_count = 0, split_tensors = 0;
         std::set<uint64_t> split_numbers;
         bool have_architecture = false;
@@ -266,8 +301,9 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     tensor.shape[0] != (uint64_t) ref.ne0 || tensor.shape[1] != (uint64_t) ref.ne1) {
                     err = "native dense: incompatible matrix " + tensor.name; return false;
                 }
+                const int dst_type = dense_quant_target(tensor.name, tensor.type);
                 const auto bytes = basalt::kernels::native_mmvq_weight_bytes(
-                    tensor.type, (int) ref.ne0, (int) ref.ne1);
+                    dst_type, (int) ref.ne0, (int) ref.ne1);
                 void* where = nullptr;
                 DevicePtr own;
                 if (slab_base != nullptr && slab_used + bytes <= slab_bytes) {
@@ -282,7 +318,36 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     where = allocation;
                 }
                 std::string upload_err;
-                if (where == nullptr || !uploader.upload(gguf.path(), gguf.data_start() + tensor.offset, bytes, where, upload_err)) {
+                if (dst_type != (int) tensor.type && tensor.type == 30) {
+                    const uint64_t src_bytes = (uint64_t) ref.ne0 * (uint64_t) ref.ne1 * 2ull;
+                    if (src_bytes > qstage_cap) {
+                        qstage.reset();
+                        qstage_cap = 0;
+                        void* qs = nullptr;
+                        if (cudaMalloc(&qs, src_bytes) != cudaSuccess) {
+                            err = "native dense: staging buffer for on-load quantization failed";
+                            return false;
+                        }
+                        qstage.reset(qs);
+                        qstage_cap = src_bytes;
+                    }
+                    if (where == nullptr || !uploader.upload(gguf.path(), gguf.data_start() + tensor.offset, src_bytes,
+                                                             qstage.get(), upload_err)) {
+                        err = "native dense upload " + tensor.name + ": " +
+                              (where == nullptr ? std::string("no device memory") : upload_err);
+                        return false;
+                    }
+                    const int64_t nelems = (int64_t) ref.ne0 * (int64_t) ref.ne1;
+                    const bool qok = dst_type == 8
+                                         ? basalt::kernels::bf16_to_q8_0((const uint16_t*) qstage.get(), where, nelems, nullptr)
+                                         : basalt::kernels::bf16_to_q5_0((const uint16_t*) qstage.get(), where, nelems, nullptr);
+                    if (!qok || cudaDeviceSynchronize() != cudaSuccess) {
+                        err = "native dense: on-load quantization failed for " + tensor.name;
+                        return false;
+                    }
+                    ++quant_count;
+                    quant_saved += src_bytes - bytes;
+                } else if (where == nullptr || !uploader.upload(gguf.path(), gguf.data_start() + tensor.offset, bytes, where, upload_err)) {
                     err = "native dense upload " + tensor.name + ": " +
                           (where == nullptr ? std::string("no device memory") : upload_err);
                     return false;
@@ -290,8 +355,13 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 max_in = (std::max)(max_in, (int) ref.ne0);
                 total += bytes;
                 progress.add(bytes);
-                pending.push_back(Pending{&ref, (int) tensor.type, bytes, where, std::move(own)});
+                pending.push_back(Pending{&ref, dst_type, bytes, where, std::move(own)});
             }
+        }
+        qstage.reset();
+        if (quant_count > 0) {
+            basalt::log::info("basalt dense", "quantized %llu BF16 dense matrices on load (saved %.1f MiB VRAM)",
+                              (unsigned long long) quant_count, (double) quant_saved / 1048576.0);
         }
         if (pending.empty()) { err = "native dense: no supported GDN/QSA matrices in supplied shards"; return false; }
         void* allocation = nullptr;
