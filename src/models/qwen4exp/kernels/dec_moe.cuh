@@ -620,6 +620,80 @@ __device__ __forceinline__ void dm_gu_item(const uint8_t* blob, int e0, int e1, 
                               (unsigned long long) blob);
 }
 
+template<int NC, bool EXACT_N = false>
+__device__ __forceinline__ void row_dot_q5_k_s(const uint8_t* __restrict__ row, const block_q8_1* __restrict__ x,
+                                               const float* __restrict__ xsum, const int (&off)[NC], int n, int nb,
+                                               int lane, float (&s)[NC]) {
+    using F = Fmt<13>;
+    using S = Split<13>;
+    const bool do_min = (lane & 3) == 0;
+#pragma unroll
+    for (int c = 0; c < NC; ++c) s[c] = 0.0f;
+    for (int k = lane; k < nb * F::ipb; k += 32) {
+        const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+        const S::W w = S::load(row, kbx, iqs);
+        const int xbo = kbx * 8;
+#pragma unroll
+        for (int c = 0; c < NC; ++c)
+            if (EXACT_N || c < n) s[c] += S::apply_s(w, x + off[c] + xbo, xsum + off[c] + xbo, iqs, do_min);
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c)
+        if (EXACT_N || c < n) s[c] = warp_sum(s[c]);
+}
+
+__device__ __forceinline__ void dm_gu_item_q5k_s(const uint8_t* blob, int e0, int e1, const int32_t* __restrict__ ent_tok,
+                                                 const block_q8_1* __restrict__ s_xq, const float* __restrict__ s_xsum,
+                                                 const NativeExpertLayout& L, int rb, float* __restrict__ gate,
+                                                 float* __restrict__ up, int warp, int lane) {
+    const int row = rb * GU_ROWS + warp;
+    if (row >= 2 * L.n_ff) return;
+    const bool is_up = row >= L.n_ff;
+    const int r = is_up ? row - (int) L.n_ff : row;
+    const int nb = (int) (L.n_embd / 256), xb = (int) (L.n_embd / 32);
+    float* dst = is_up ? up : gate;
+    const uint8_t* wr = blob + (size_t) row * L.gu_row;
+    for (int e = e0; e < e1; e += GRP_NC) {
+        const int n = min(GRP_NC, e1 - e);
+        if (n == 1) {
+            const int off1[1] = { ent_tok[e] * xb };
+            float s1[1];
+            row_dot_q5_k_s<1, true>(wr, s_xq, s_xsum, off1, 1, nb, lane, s1);
+            if (lane == 0) dst[(size_t) e * L.n_ff + r] = s1[0];
+        } else if (n == 2) {
+            const int off2[2] = { ent_tok[e] * xb, ent_tok[e + 1] * xb };
+            float s2[2];
+            row_dot_q5_k_s<2, true>(wr, s_xq, s_xsum, off2, 2, nb, lane, s2);
+            if (lane < 2) dst[(size_t) (e + lane) * L.n_ff + r] = s2[lane];
+        } else {
+            int off[GRP_NC];
+#pragma unroll
+            for (int c = 0; c < GRP_NC; ++c) off[c] = ent_tok[e + min(c, n - 1)] * xb;
+            float s[GRP_NC];
+            row_dot_q5_k_s<GRP_NC, false>(wr, s_xq, s_xsum, off, n, nb, lane, s);
+#pragma unroll
+            for (int c = 0; c < GRP_NC; ++c)
+                if (c < n && lane == c) dst[(size_t) (e + c) * L.n_ff + r] = s[c];
+        }
+    }
+}
+
+template<int TG>
+struct DmGlue1Smem {
+    uint32_t tab[kDmGlueExperts];
+};
+template<>
+struct DmGlue1Smem<13> {
+    union {
+        uint32_t tab[kDmGlueExperts];
+        struct {
+            uint32_t xq_buf[4 * 64 * 9];
+            float xsum[4 * 64];
+        } q5k;
+        float xsum16[kDmGlueTokens * 64];
+    };
+};
+
 template<int TG>
 __global__ void __launch_bounds__(256, 4) dm_glue_gu1_kernel(DmGlueArgs a, NativeExpertLayout L,
                                                              float* __restrict__ gate, float* __restrict__ up,
@@ -627,7 +701,8 @@ __global__ void __launch_bounds__(256, 4) dm_glue_gu1_kernel(DmGlueArgs a, Nativ
     (void) hq;
     __shared__ int32_t s_ids[kDmCap], s_start[kDmCap + 1], s_tok[kDmCap];
     __shared__ unsigned long long s_ptr[kDmCap];
-    __shared__ uint32_t s_tab[kDmGlueExperts];
+    __shared__ DmGlue1Smem<TG> s_u;
+    uint32_t* const s_tab = s_u.tab;
     __shared__ int2 s_wtot[4];
     __shared__ int s_dup;
     const int tid = threadIdx.x, n = a.n_tok * a.k;
@@ -748,11 +823,56 @@ __global__ void __launch_bounds__(256, 4) dm_glue_gu1_kernel(DmGlueArgs a, Nativ
         pdl_trigger();
     }
     const int nx = (int) (2 * L.n_ff + GU_ROWS - 1) / GU_ROWS;
-    const int items = nx * ng;   // one (row block, group) item each
     const auto* xq = (const block_q8_1*) a.xq;
     // the first item is the block's own, the rest are taken off the launch's counter as blocks free up; the
     // last block to finish zeroes the counters for the next launch
     __shared__ int s_next[2];
+    if constexpr (TG == 13) {
+        if (L.n_embd == 2048 && a.n_tok <= kDmGlueTokens) {
+            const int nx2 = (nx + 1) >> 1;
+            const int items2 = nx2 * ng;
+            if (a.n_tok <= 4) {
+                const uint32_t* xsrc = reinterpret_cast<const uint32_t*>(xq);
+                const int xwords = a.n_tok * 64 * 9;
+                for (int i = tid; i < xwords; i += 256) s_u.q5k.xq_buf[i] = xsrc[i];
+                __syncthreads();
+                const block_q8_1* s_xq = reinterpret_cast<const block_q8_1*>(s_u.q5k.xq_buf);
+                if (tid < a.n_tok * 64) s_u.q5k.xsum[tid] = q8_1_block_sum(s_xq[tid]);
+                __syncthreads();
+                int it = wb;
+                for (int i = 0; it < items2; ++i) {
+                    if (tid == 0) s_next[i & 1] = nwork + (int) atomicAdd(&g_dm_glue1_work[0], 1u);
+                    const int bx0 = (it % nx2) * 2, g = it / nx2;
+                    const uint8_t* bl = (const uint8_t*) s_ptr[g];
+                    const int e0 = s_start[g], e1 = s_start[g + 1];
+                    dm_gu_item_q5k_s(bl, e0, e1, s_tok, s_xq, s_u.q5k.xsum, L, bx0, gate, up, warp, lane);
+                    if (bx0 + 1 < nx)
+                        dm_gu_item_q5k_s(bl, e0, e1, s_tok, s_xq, s_u.q5k.xsum, L, bx0 + 1, gate, up, warp, lane);
+                    __syncthreads();
+                    it = s_next[i & 1];
+                }
+            } else {
+                const int nblk = a.n_tok * 64;
+                for (int i = tid; i < nblk; i += 256) s_u.xsum16[i] = q8_1_block_sum(xq[i]);
+                __syncthreads();
+                int it = wb;
+                for (int i = 0; it < items2; ++i) {
+                    if (tid == 0) s_next[i & 1] = nwork + (int) atomicAdd(&g_dm_glue1_work[0], 1u);
+                    const int bx0 = (it % nx2) * 2, g = it / nx2;
+                    const uint8_t* bl = (const uint8_t*) s_ptr[g];
+                    const int e0 = s_start[g], e1 = s_start[g + 1];
+                    dm_gu_item_q5k_s(bl, e0, e1, s_tok, xq, s_u.xsum16, L, bx0, gate, up, warp, lane);
+                    if (bx0 + 1 < nx)
+                        dm_gu_item_q5k_s(bl, e0, e1, s_tok, xq, s_u.xsum16, L, bx0 + 1, gate, up, warp, lane);
+                    __syncthreads();
+                    it = s_next[i & 1];
+                }
+            }
+            finish();
+            return;
+        }
+    }
+    const int items = nx * ng;   // one (row block, group) item each
     int it = wb;
     for (int i = 0; it < items; ++i) {
         if (tid == 0) s_next[i & 1] = nwork + (int) atomicAdd(&g_dm_glue1_work[0], 1u);
@@ -807,30 +927,35 @@ __device__ __forceinline__ void dm_down_item(const uint8_t* rows, int e0, int e1
     const int nb = (int) (L.n_ff / Fmt<TD>::qk);
     (void) nb;
     [[maybe_unused]] const float sc = expert_out_scale<TD>(blob, L, 2);
-    if constexpr (kDown40<TD>) {   // K = 40 calls per row: 8 lanes a row
+    if constexpr (kDown40<TD>) {   // K = 40 (hb=20) or K = 32 (hb=16) calls per row: 8 lanes a row
         const int rl = tid >> 3, r = rb * 32 + rl, t = tid & 7;
         if (r >= L.n_embd) return;
+        const int hb = (int) (L.n_ff / 32);
+        const int K = nb * Fmt<TD>::ipb;
         const uint8_t* wr = rows + (size_t) rl * L.d_row;
         for (int e = e0; e < e1; e += GRP_NC) {
-            const int n = min(GRP_NC, e1 - e), b = (e - e0) * 20;
+            const int n = min(GRP_NC, e1 - e), b = (e - e0) * hb;
             if (n == 1) {
                 const int off1[1] = { b };
                 float s1[1];
-                row_dot_40_sub8<TD, 1, true>(wr, s_hq, off1, 1, t, s1);
+                if (hb == 20) row_dot_40_sub8<TD, 1, true>(wr, s_hq, off1, 1, t, s1);
+                else row_dot_sub8<TD, 1, true>(wr, s_hq, off1, 1, K, t, s1);
                 tail_scale<TD>(s1, sc);
                 if (t == 0) s_out[(e - e0) * ROWS + rl] = s1[0];
             } else if (n == 2) {
-                const int off2[2] = { b, b + 20 };
+                const int off2[2] = { b, b + hb };
                 float s2[2];
-                row_dot_40_sub8<TD, 2, true>(wr, s_hq, off2, 2, t, s2);
+                if (hb == 20) row_dot_40_sub8<TD, 2, true>(wr, s_hq, off2, 2, t, s2);
+                else row_dot_sub8<TD, 2, true>(wr, s_hq, off2, 2, K, t, s2);
                 tail_scale<TD>(s2, sc);
                 if (t < 2) s_out[(e - e0 + t) * ROWS + rl] = s2[t];
             } else {
                 int off[GRP_NC];
 #pragma unroll
-                for (int c = 0; c < GRP_NC; ++c) off[c] = b + min(c, n - 1) * 20;
+                for (int c = 0; c < GRP_NC; ++c) off[c] = b + min(c, n - 1) * hb;
                 float s[GRP_NC];
-                row_dot_40_sub8<TD, GRP_NC>(wr, s_hq, off, n, t, s);
+                if (hb == 20) row_dot_40_sub8<TD, GRP_NC>(wr, s_hq, off, n, t, s);
+                else row_dot_sub8<TD, GRP_NC>(wr, s_hq, off, n, K, t, s);
                 tail_scale<TD>(s, sc);
 #pragma unroll
                 for (int c = 0; c < GRP_NC; ++c)

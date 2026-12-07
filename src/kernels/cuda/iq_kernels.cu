@@ -1235,36 +1235,61 @@ template<> struct Split<12> {   // Q4_K
     }
 };
 template<> inline constexpr bool kSplit<13> = true;
-template<> struct Split<13> {   // Q5_K
-    struct W { int vl[2]; int vh[2]; uint16_t aux[2]; half2 dm; };
+template<> struct Split<13> {   // Q5_K: unpack 5-bit weights and scale/min products once in load()
+    struct W { int v[4]; float dsc[2]; float dmn[2]; };
     template<bool STAGE_GRID = false>
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ = nullptr) {
         const block_q5_K* bq5_K = (const block_q5_K*) vbq + kbx;
-        W r;
         const int bq8_offset = QR5_K * ((iqs / 2) / (QI8_1 / 2));
         const int* ql = (const int*) (bq5_K->qs + 16 * bq8_offset + 4 * ((iqs / 2) % 4));
         const int* qh = (const int*) (bq5_K->qh + 4 * ((iqs / 2) % 4));
-        r.vl[0] = ql[0];
-        r.vl[1] = ql[4];
-        r.vh[0] = qh[0] >> bq8_offset;
-        r.vh[1] = qh[4] >> bq8_offset;
-        k_scale_min(bq5_K->scales, bq8_offset, r.aux);
-        r.dm = bq5_K->dm;
+        const int vl0 = ql[0], vl1 = ql[4];
+        const int vh0 = qh[0] >> bq8_offset, vh1 = qh[4] >> bq8_offset;
+        W r;
+        r.v[0] = (vl0 & 0x0F0F0F0F) | ((vh0 << 4) & 0x10101010);
+        r.v[1] = (vl1 & 0x0F0F0F0F) | ((vh1 << 4) & 0x10101010);
+        r.v[2] = ((vl0 >> 4) & 0x0F0F0F0F) | ((vh0 << 3) & 0x10101010);
+        r.v[3] = ((vl1 >> 4) & 0x0F0F0F0F) | ((vh1 << 3) & 0x10101010);
+        uint16_t aux[2];
+        k_scale_min(bq5_K->scales, bq8_offset, aux);
+        const float2 dm5f = __half22float2(bq5_K->dm);
+        r.dsc[0] = dm5f.x * (float) (aux[0] & 0xFFu);
+        r.dsc[1] = dm5f.x * (float) (aux[0] >> 8);
+        r.dmn[0] = -dm5f.y * (float) (aux[1] & 0xFFu);
+        r.dmn[1] = -dm5f.y * (float) (aux[1] >> 8);
         return r;
     }
     __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
-        int u[2 * QR5_K];
-        float d8[QR5_K];
         const int bq8_offset = QR5_K * ((iqs / 2) / (QI8_1 / 2));
-#pragma unroll
-        for (int i = 0; i < QR5_K; ++i) {
-            const block_q8_1* bq8i = bq8_1 + bq8_offset + i;
-            d8[i] = __low2float(bq8i->ds);
-            const int* q8 = (const int*) bq8i->qs + ((iqs / 2) % 4);
-            u[2 * i + 0] = q8[0];
-            u[2 * i + 1] = q8[4];
-        }
-        return vec_dot_q5_K_q8_1_impl_vmmq(r.vl, r.vh, u, pack_scale_min(r.aux), r.dm, d8);
+        const int qoff = (iqs / 2) % 4;
+        const block_q8_1* b0 = bq8_1 + bq8_offset;
+        const block_q8_1* b1 = b0 + 1;
+        const int* q8_0 = (const int*) b0->qs + qoff;
+        const int* q8_1 = (const int*) b1->qs + qoff;
+        const int u00 = q8_0[0], u01 = q8_0[4];
+        const int u10 = q8_1[0], u11 = q8_1[4];
+        const int dot1_0 = ggml_cuda_dp4a(r.v[0], u00, ggml_cuda_dp4a(r.v[1], u01, 0));
+        const int dot2_0 = ggml_cuda_dp4a(0x01010101, u00, ggml_cuda_dp4a(0x01010101, u01, 0));
+        const int dot1_1 = ggml_cuda_dp4a(r.v[2], u10, ggml_cuda_dp4a(r.v[3], u11, 0));
+        const int dot2_1 = ggml_cuda_dp4a(0x01010101, u10, ggml_cuda_dp4a(0x01010101, u11, 0));
+        const float d8_0 = __low2float(b0->ds), d8_1 = __low2float(b1->ds);
+        return __fmaf_rn(d8_0, __fmaf_rn((float) dot1_0, r.dsc[0], (float) dot2_0 * r.dmn[0]),
+                         d8_1 * __fmaf_rn((float) dot1_1, r.dsc[1], (float) dot2_1 * r.dmn[1]));
+    }
+    __device__ static float apply_s(const W& r, const block_q8_1* __restrict__ bq8_1, const float* __restrict__ xsum,
+                                    int iqs, bool do_min) {
+        const int bq8_offset = QR5_K * ((iqs / 2) / (QI8_1 / 2));
+        const int qoff = (iqs / 2) % 4;
+        const block_q8_1* b0 = bq8_1 + bq8_offset;
+        const block_q8_1* b1 = b0 + 1;
+        const int* q8_0 = (const int*) b0->qs + qoff;
+        const int* q8_1 = (const int*) b1->qs + qoff;
+        const int dot1_0 = ggml_cuda_dp4a(r.v[0], q8_0[0], ggml_cuda_dp4a(r.v[1], q8_0[4], 0));
+        const int dot1_1 = ggml_cuda_dp4a(r.v[2], q8_1[0], ggml_cuda_dp4a(r.v[3], q8_1[4], 0));
+        float v = __fmaf_rn(__low2float(b0->ds) * (float) dot1_0, r.dsc[0],
+                            __low2float(b1->ds) * (float) dot1_1 * r.dsc[1]);
+        if (do_min) v = __fmaf_rn(r.dmn[0], xsum[bq8_offset], __fmaf_rn(r.dmn[1], xsum[bq8_offset + 1], v));
+        return v;
     }
 };
 template<> inline constexpr bool kSplit<10> = true;
@@ -2628,6 +2653,67 @@ __device__ __forceinline__ void row_dot_sub8(const uint8_t* row, const block_q8_
     }
 }
 
+// Whole-block 8-lane sub-warp Q5_1 row dot for n_ff == 512 (16 blocks, 2 whole 24B blocks per lane) with precomputed
+// per-block quantized activation sums s_hsum[off + ib] = d8 * sum_32(q8), avoiding duplicate dm/qh loads and sumu dp4a.
+template<int NC, bool EXACT_N = false>
+__device__ __forceinline__ void row_dot_q5_1_512_sub8(const uint8_t* __restrict__ row, const block_q8_1* __restrict__ x,
+                                                      const float* __restrict__ xsum, const int (&off)[NC], int n, int t,
+                                                      float (&s)[NC]) {
+#pragma unroll
+    for (int c = 0; c < NC; ++c) s[c] = 0.0f;
+#pragma unroll 1
+    for (int pass = 0; pass < 2; ++pass) {
+        const int ib = t + 8 * pass;
+        const uint2* p = (const uint2*) (row + (size_t) ib * sizeof(block_q5_1));
+        const uint2 w0 = p[0], w1 = p[1], w2 = p[2];
+        half2 hdm;
+        memcpy(&hdm, &w0.x, 4);
+        const float2 dm = __half22float2(hdm);
+        const uint32_t qh = w0.y;
+        const uint32_t qs[4] = { w1.x, w1.y, w2.x, w2.y };
+        int vlo[4], vhi[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t vl = qs[k];
+            const uint32_t hl = (((qh >> (4 * k)) & 0xFu) * 0x02040810u) & 0x10101010u;
+            const uint32_t hh = (((qh >> (16 + 4 * k)) & 0xFu) * 0x02040810u) & 0x10101010u;
+            vlo[k] = (int) ((vl & 0x0F0F0F0Fu) | hl);
+            vhi[k] = (int) (((vl >> 4) & 0x0F0F0F0Fu) | hh);
+        }
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            if (EXACT_N || c < n) {
+                const int idx = off[c] + ib;
+                const block_q8_1* bq = x + idx;
+                const int* u = (const int*) bq->qs;
+                int sumi = 0;
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    sumi = ggml_cuda_dp4a(vlo[k], u[k], sumi);
+                    sumi = ggml_cuda_dp4a(vhi[k], u[k + 4], sumi);
+                }
+                const float d8 = __low2float(bq->ds);
+                s[c] = __fmaf_rn((float) sumi, dm.x * d8, __fmaf_rn(dm.y, xsum[idx], s[c]));
+            }
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        if (EXACT_N || c < n) {
+#pragma unroll
+            for (int o = 4; o > 0; o >>= 1) s[c] += __shfl_xor_sync(0xffffffffu, s[c], o);
+        }
+    }
+}
+
+__device__ __forceinline__ float q8_1_block_sum(const block_q8_1& b) {
+    const int* u = (const int*) b.qs;
+    int s = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) s = ggml_cuda_dp4a(0x01010101, u[i], s);
+    return __low2float(b.ds) * (float) s;
+}
+
 // native_down_multi_kernel's generic path with four rows a warp (32 a block) through row_dot_sub8, for a down row of
 // kDownSub8Calls calls (n_ff 2304 of 256-value blocks) or of KC calls: the same bits.  DEP: launched as a programmatic
 // dependent, the block's first group's rows are prefetched into L2 before the wait.  KC > 0: the row is KC calls,
@@ -2684,6 +2770,70 @@ __global__ void __launch_bounds__(256) native_down_sub8_kernel(const unsigned lo
 #pragma unroll
                 for (int c = 0; c < GRP_NC; ++c)
                     if (c < n && t == c) out[(size_t) ent_dst[e + c] * L.n_embd + r] = s[c];
+            }
+        }
+    }
+}
+
+// Dedicated 8-lane sub-warp Q5_1 down kernel for n_ff == 512 (hb == 16): stages GRP_NC * 16 q8_1 blocks and their
+// precomputed block sums in shared memory so row_dot_q5_1_512_sub8 avoids duplicate dm/qh loads and sumu dp4a.
+template<bool DEP = false>
+__global__ void __launch_bounds__(256) native_down_q5_1_512_sub8_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                                        const int32_t* __restrict__ grp_start,
+                                                                        const int32_t* __restrict__ n_groups,
+                                                                        const int32_t* __restrict__ ent_dst,
+                                                                        const block_q8_1* __restrict__ hq,
+                                                                        NativeExpertLayout L,
+                                                                        float* __restrict__ out) {
+    const int ng = *n_groups;
+    if (blockIdx.y >= ng) return;
+    if constexpr (DEP) {
+        const int r0 = blockIdx.x * kDownSub8Rows, nr = min(kDownSub8Rows, (int) L.n_embd - r0);
+        const uint8_t* p = (const uint8_t*) grp_ptr[blockIdx.y] + L.down_off + (size_t) r0 * L.d_row;
+        for (int o = threadIdx.x * 128; o < nr * (int) L.d_row; o += 256 * 128)
+            asm volatile("prefetch.global.L2 [%0];" ::"l"(p + o));
+        pdl_wait();
+        pdl_launch_dependents();
+    }
+    const int r = blockIdx.x * kDownSub8Rows + (threadIdx.x >> 3), t = threadIdx.x & 7;
+    const bool valid_r = r < L.n_embd;
+    const size_t w_off = L.down_off + (size_t) (valid_r ? r : 0) * L.d_row;
+    __shared__ uint32_t s_hq_buf[GRP_NC * 16 * 9];
+    __shared__ float s_hsum[GRP_NC * 16];
+    const block_q8_1* s_hq = reinterpret_cast<const block_q8_1*>(s_hq_buf);
+    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+        const uint8_t* wr = (const uint8_t*) grp_ptr[g] + w_off;
+        const int e0 = grp_start[g], e1 = grp_start[g + 1];
+        for (int e = e0; e < e1; e += GRP_NC) {
+            const int n = min(GRP_NC, e1 - e);
+            const uint32_t* src = reinterpret_cast<const uint32_t*>(hq + (size_t) e * 16);
+            const int words = n * 16 * 9;
+            __syncthreads();
+            for (int i = threadIdx.x; i < words; i += 256) s_hq_buf[i] = src[i];
+            __syncthreads();
+            if (threadIdx.x < n * 16) s_hsum[threadIdx.x] = q8_1_block_sum(s_hq[threadIdx.x]);
+            __syncthreads();
+            if (valid_r) {
+                if (n == 1) {
+                    const int off1[1] = { 0 };
+                    float s1[1];
+                    row_dot_q5_1_512_sub8<1, true>(wr, s_hq, s_hsum, off1, 1, t, s1);
+                    if (t == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = s1[0];
+                } else if (n == 2) {
+                    const int off2[2] = { 0, 16 };
+                    float s2[2];
+                    row_dot_q5_1_512_sub8<2, true>(wr, s_hq, s_hsum, off2, 2, t, s2);
+                    if (t < 2) out[(size_t) ent_dst[e + t] * L.n_embd + r] = t == 0 ? s2[0] : s2[1];
+                } else {
+                    int off[GRP_NC];
+#pragma unroll
+                    for (int c = 0; c < GRP_NC; ++c) off[c] = min(c, n - 1) * 16;
+                    float s[GRP_NC];
+                    row_dot_q5_1_512_sub8<GRP_NC>(wr, s_hq, s_hsum, off, n, t, s);
+#pragma unroll
+                    for (int c = 0; c < GRP_NC; ++c)
+                        if (c < n && t == c) out[(size_t) ent_dst[e + c] * L.n_embd + r] = s[c];
+                }
             }
         }
     }
@@ -3344,6 +3494,7 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
 template<int TD>
 bool down_sub8(const NativeExpertLayout& L) {
     if constexpr (TD == 40) return L.n_ff == 1152 || L.n_ff == 512;
+    else if constexpr (TD == 7) return L.n_ff == 512;
     else if constexpr (TD == 8 || TD == 46) return L.n_ff == 1152 && L.n_embd == 2304;   // Q8_0 at 1152 x 2304: 144 calls
     else if constexpr (kDown40<TD> || TD == 42) return false;
     else return L.n_ff % Fmt<TD>::qk == 0 && (L.n_ff / Fmt<TD>::qk) * Fmt<TD>::ipb == kDownSub8Calls;
@@ -3361,6 +3512,13 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
             if (L.n_ff == 512) {   // 32 calls a row
                 if (dep) launch_dependent(native_down_sub8_kernel<40, true, 32>, g8, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
                 else native_down_sub8_kernel<40, false, 32><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                return;
+            }
+        }
+        if constexpr (TD == 7) {
+            if (L.n_ff == 512) {
+                if (dep) launch_dependent(native_down_q5_1_512_sub8_kernel<true>, g8, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                else native_down_q5_1_512_sub8_kernel<false><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
                 return;
             }
         }

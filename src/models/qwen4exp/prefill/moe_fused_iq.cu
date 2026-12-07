@@ -35,6 +35,7 @@
 //     item's first weights into L2 while the current one runs.
 // Same math as above, rounded in another order: the products agree to the last bits, H's int8 codes almost always.
 #include "basalt/models/qwen4exp/prefill/moe_fused_iq.hpp"
+#include "moe_fused_v2_a3b.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -123,9 +124,18 @@ __global__ void quant_act_nat_kernel(const float* __restrict__ x, int64_t nblk, 
         a1 = fmaxf(a1, __shfl_xor_sync(0xffffffffu, a1, o));
     }
     uint8_t* out = xa + w * AB;
-    out[lane] = (uint8_t) (int8_t) (a0 > 0.0f ? __float2int_rn(v0 * (127.0f / a0)) : 0);
-    out[32 + lane] = (uint8_t) (int8_t) (a1 > 0.0f ? __float2int_rn(v1 * (127.0f / a1)) : 0);
-    if (lane == 0) *(float4*) (out + 64) = make_float4(a0 / 127.0f, a1 / 127.0f, 0.0f, 0.0f);
+    const int q0 = a0 > 0.0f ? __float2int_rn(v0 * (127.0f / a0)) : 0;
+    const int q1 = a1 > 0.0f ? __float2int_rn(v1 * (127.0f / a1)) : 0;
+    out[lane] = (uint8_t) (int8_t) q0;
+    out[32 + lane] = (uint8_t) (int8_t) q1;
+    int s0 = q0, s1 = q1;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        s0 += __shfl_xor_sync(0xffffffffu, s0, o);
+        s1 += __shfl_xor_sync(0xffffffffu, s1, o);
+    }
+    const float d0 = a0 / 127.0f, d1 = a1 / 127.0f;
+    if (lane == 0) *(float4*) (out + 64) = make_float4(d0, d1, d0 * (float) s0, d1 * (float) s1);
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -865,6 +875,8 @@ struct DevInfo {
     int sms = 0, occ = 1;
     bool mix_ok = false;   // the FUSED_MIX kernels run here
     int mix_occ = 1;
+    bool a3b_q5_ok = false;   // kA3b (2048 x 512) Q5_K/Q5_1 v2 kernels
+    int a3b_q5_occ = 1;
     int v2 = -1, v2_occ = 1;   // the v2 kernels: -1 not set up yet, 0 unavailable, 1 ready
 };
 std::mutex g_mu;
@@ -900,6 +912,16 @@ template <bool GU> bool setup_v2(int& occ) {
                  GU ? "gate/up" : "down", fa.numRegs, (size_t) fa.localSizeBytes, V2<GU>::SMEM);
     return true;
 }
+bool setup_v2_a3b(const V2A3bSpec& sp, int& occ) {
+    cudaFuncAttributes fa{};
+    if (cudaFuncGetAttributes(&fa, sp.fn) != cudaSuccess || fa.ptxVersion < 80) return false;
+    if (cudaFuncSetAttribute(sp.fn, cudaFuncAttributeMaxDynamicSharedMemorySize, sp.smem) != cudaSuccess) return false;
+    int o = 0;
+    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o, sp.fn, kV2A3bThreads, sp.smem) != cudaSuccess || o < 1)
+        return false;
+    occ = std::min(occ, o);
+    return true;
+}
 
 const DevInfo& dev_info() {
     int dev = 0;
@@ -923,6 +945,9 @@ const DevInfo& dev_info() {
     FUSED_MIX(MIX_SETUP)
 #undef MIX_SETUP
     d.mix_occ = d.mix_ok ? mocc : 1;
+    int aocc = 1 << 20;
+    d.a3b_q5_ok = setup_v2_a3b(v2_spec_q5_k_gu_2048(), aocc) && setup_v2_a3b(v2_spec_q5_1_d_512(), aocc);
+    d.a3b_q5_occ = d.a3b_q5_ok ? aocc : 1;
     cudaGetLastError();
     return d;
 }
@@ -988,6 +1013,11 @@ void launch_v2(unsigned grid, const Batch& b, const NativeGeom& g, const Tables&
                const int32_t* src, void* out, float* dm, int* ctr, cudaStream_t s) {
     v2_kernel<GU><<<grid, V2_THREADS, V2<GU>::SMEM, s>>>(b, g, tb, (const uint8_t*) act, src, (uint8_t*) out, dm, ctr);
 }
+void launch_v2_a3b(const V2A3bSpec& sp, unsigned grid, Batch b, NativeGeom g, A3bTables tb, const uint8_t* act,
+                   const int32_t* src, uint8_t* out, float* dm, int* ctr, cudaStream_t s) {
+    void* args[] = {&b, &g, &tb, &act, &src, &out, &dm, &ctr};
+    ck(cudaLaunchKernel(sp.fn, dim3(grid), dim3(kV2A3bThreads), args, (size_t) sp.smem, s), "v2_a3b");
+}
 
 // The work item's shape for a layer of `n` routed rows over `n_expert` experts: 128 routed rows when an expert has
 // about one such tile (56 to 112 rows on average), else 64.
@@ -998,7 +1028,11 @@ int pick_ww(int64_t n, int n_expert) {
 
 }  // namespace
 
-bool native_supported(int gu_type, int d_type, int up_type) {
+bool native_supported(int gu_type, int d_type, int up_type, int64_t n_embd, int64_t n_ff) {
+    if (n_embd == 2048 && n_ff == 512)
+        return requested() && gu_type == GGML_TYPE_Q5_K && d_type == GGML_TYPE_Q5_1 &&
+               (up_type < 0 || up_type == GGML_TYPE_Q5_K) && dev_info().a3b_q5_ok;
+    if (n_embd != 2560 || n_ff != 640) return false;
     if (up_type >= 0 && up_type != gu_type)
         return requested() && mix_covered(gu_type, up_type) && d_covered(d_type) && dev_info().mix_ok;
     return requested() && gu_covered(gu_type) && d_covered(d_type) && dev_info().ok;
@@ -1024,6 +1058,25 @@ void experts_native(const Batch& b, const NativeGeom& g_in, int n_expert, int64_
         g.up_row = g.gu_row;
     }
     const bool mix = g.up_type != g.gu_type;
+    if (g.n_embd == 2048 && g.n_ff == 512 && !mix && g.gu_type == GGML_TYPE_Q5_K && g.d_type == GGML_TYPE_Q5_1) {
+        if (!d.a3b_q5_ok) {
+            basalt::log::error("basalt", "prefill fused experts (native): kA3b Q5_K/Q5_1 kernels unavailable on this device");
+            std::exit(1);
+        }
+        const cudaStream_t s = (cudaStream_t) stream;
+        const Tables tb = tables(const_cast<void*>(scratch), n_expert);
+        const A3bTables atb{tb.cnt, tb.off, tb.fill, tb.ts, tb.tiles};
+        const int64_t tiles = (n + kTileRows - 1) / kTileRows + (b.e1 - b.e0);
+        int* ctr = v2_counters(scratch, n, n_expert);
+        ck(cudaMemsetAsync(ctr, 0, 2 * sizeof(int), s), "v2_a3b counters");
+        const V2A3bSpec sp_gu = v2_spec_q5_k_gu_2048(), sp_d = v2_spec_q5_1_d_512();
+        const unsigned gr_gu = (unsigned) std::min<int64_t>(tiles * sp_gu.nfb, (int64_t) d.sms * d.a3b_q5_occ);
+        const unsigned gr_d = (unsigned) std::min<int64_t>(tiles * sp_d.nfb, (int64_t) d.sms * d.a3b_q5_occ);
+        launch_v2_a3b(sp_gu, gr_gu, b, g, atb, (const uint8_t*) xa, src, (uint8_t*) ha, nullptr, ctr, s);
+        launch_v2_a3b(sp_d, gr_d, b, g, atb, (const uint8_t*) ha, src, nullptr, dm, ctr + 1, s);
+        ck(cudaGetLastError(), "experts_native/a3b_q5");
+        return;
+    }
     if (!d.ok || !(mix ? d.mix_ok && mix_covered(g.gu_type, g.up_type) : gu_covered(g.gu_type)) || !d_covered(g.d_type)) {
         basalt::log::error("basalt", "prefill fused experts (native): types %d / %d / %d are not covered here", g.gu_type,
                            g.up_type, g.d_type);
