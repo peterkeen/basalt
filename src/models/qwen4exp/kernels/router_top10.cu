@@ -57,7 +57,7 @@ constexpr int RT_MAX_THREADS = 512;
 /// One BLOCK per token, so the reductions have somewhere to happen.  `n_tokens` is 1 in decode; the grid keeps
 /// the batch case working without a second code path.
 __global__ void router_top10_kernel(const float* __restrict__ logits, int n_tokens, int n_expert, int k,
-                                    int* __restrict__ ids, float* __restrict__ weights, bool renorm) {
+                                    int* __restrict__ ids, float* __restrict__ weights, bool renorm, int norm_k) {
     // **`s_taken` IS FIRST SO THE OTHER TWO KEEP THEIR ALIGNMENT WITHOUT AN OFFSET PARAMETER**, and `s_p`'s
     // existing `s_ex + n_expert` stays correct because it is relative to `s_ex`.  One byte per expert.
     extern __shared__ unsigned char s_raw[];
@@ -131,7 +131,10 @@ __global__ void router_top10_kernel(const float* __restrict__ logits, int n_toke
     for (int e = tid; e < n_expert; e += nt) s_taken[e] = 0;
     __syncthreads();
 
-    for (int i = 0; i < k; ++i) {
+    const int nk = (norm_k > 0 && norm_k <= n_expert) ? norm_k : k;
+    const int passes = nk > k ? nk : k;
+    double norm_sum = 0.0;
+    for (int i = 0; i < passes; ++i) {
         float bv = -INFINITY;
         int bi = n_expert;               // a sentinel that loses to every real index
         for (int e = tid; e < n_expert; e += nt) {
@@ -163,8 +166,11 @@ __global__ void router_top10_kernel(const float* __restrict__ logits, int n_toke
                         if (!s_taken[e]) { ix = e; break; }
                     }
                 }
-                ids[(size_t) t * k + i] = ix;
-                weights[(size_t) t * k + i] = v;
+                if (i < k) {
+                    ids[(size_t) t * k + i] = ix;
+                    weights[(size_t) t * k + i] = v;
+                }
+                if (i < nk) norm_sum += (double) v;
                 if (ix < n_expert) s_taken[ix] = 1;
             }
         }
@@ -174,9 +180,7 @@ __global__ void router_top10_kernel(const float* __restrict__ logits, int n_toke
 
     // ---- renormalise, with ggml's lower clamp.  Order preserved.
     if (renorm && tid == 0) {
-        double s = 0.0;
-        for (int i = 0; i < k; ++i) s += (double) weights[(size_t) t * k + i];
-        const double sc = fmax(s, 6.103515625e-05);       // 2**-14
+        const double sc = fmax(norm_sum, 6.103515625e-05);       // 2**-14
         for (int i = 0; i < k; ++i)
             weights[(size_t) t * k + i] = (float) ((double) weights[(size_t) t * k + i] / sc);
     }
@@ -188,10 +192,14 @@ __global__ void router_top10_kernel(const float* __restrict__ logits, int n_toke
 }  // namespace
 
 void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* ids, float* weights,
-                  void* stream, bool renorm) {
+                  void* stream, bool renorm, int norm_k) {
     if (n_tokens <= 0 || n_expert <= 0 || k <= 0) return;
     if (k > 64) {
         basalt::log::error("basalt", "router_top10: k %d exceeds the kernel's 64", k);
+        std::exit(1);
+    }
+    if (norm_k > 64) {
+        basalt::log::error("basalt", "router_top10: norm_k %d exceeds the kernel's 64", norm_k);
         std::exit(1);
     }
     if (n_expert > RT_MAX_THREADS * 64) {
@@ -220,7 +228,7 @@ void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* i
         }
     }
     router_top10_kernel<<<(unsigned) n_tokens, threads, smem, (cudaStream_t) stream>>>(
-        logits, n_tokens, n_expert, k, ids, weights, renorm);
+        logits, n_tokens, n_expert, k, ids, weights, renorm, norm_k);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "router_top10 launch: %s", cudaGetErrorString(e));

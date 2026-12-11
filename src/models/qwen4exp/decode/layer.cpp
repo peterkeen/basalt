@@ -301,9 +301,9 @@ project_bf16(x, (const uint16_t*) w_router->data, b.logits, g.n_embd, g.n_expert
 // ---- routing: softmax over ALL experts, stable descending argsort with ties by index, gather, renormalise
 // the native fused router is built for 512 or 256 experts and 10 or 8 picks; anything else takes the generic top-k kernel
 if (native_router_supported(g.n_expert, k) && g.norm_topk) {
-    try { native_router(b.logits, b.ids, b.weights, (int) g.n_expert, (int) k, stream); }
+    try { native_router(b.logits, b.ids, b.weights, (int) g.n_expert, (int) k, stream, (int) g.n_expert_norm); }
     catch (const std::exception& error) { err = v.name("router") + ": " + error.what(); return false; }
-} else router_top10(b.logits, 1, (int) g.n_expert, (int) k, b.ids, b.weights, stream, g.norm_topk);
+} else router_top10(b.logits, 1, (int) g.n_expert, (int) k, b.ids, b.weights, stream, g.norm_topk, (int) g.n_expert_norm);
 // ---- THE DOORBELL, AND IT IS THE WHOLE POINT OF THE PROTOCOL.  The routed experts' INPUT (`x`) and the miss list
 // (`ids`, `weights`) are published to the host HERE, before anything that depends on them, so a CPU pool can start
 // on them while the GPU keeps working.  Both the copy and the ring are captured into `G[l]` like anything else - a
@@ -332,7 +332,7 @@ bool moe_route_window(const WeightTable& tables, const ModelGeometry& g, int64_t
     const WeightRef* w_router = v.get("ffn_gate_inp.weight");
     if (w_router == nullptr) { err = v.name("ffn_gate_inp.weight") + " is missing"; return false; }
     bf16_gemv_fp32_mmvf_cols(x, (const uint16_t*) w_router->data, logits, g.n_embd, g.n_expert, n, stream);
-    router_top10(logits, n, (int) g.n_expert, (int) k, ids, weights, stream, g.norm_topk);
+    router_top10(logits, n, (int) g.n_expert, (int) k, ids, weights, stream, g.norm_topk, (int) g.n_expert_norm);
     return true;
 }
 bool moe_shared(const WeightTable& tables, const ModelGeometry& g, int64_t layer, const MoEBuffers& b,                const float* x, void* stream, std::string& err) {    using namespace basalt::kernels;    const LayerView v(tables, layer);    const WeightRef* w_ginp = v.get("ffn_gate_inp_shexp.weight");    const WeightRef* w_sgate = v.get("ffn_gate_shexp.weight");    const WeightRef* w_sup = v.get("ffn_up_shexp.weight");    const WeightRef* w_sdown = v.get("ffn_down_shexp.weight");    const char* missing = !w_ginp ? "ffn_gate_inp_shexp.weight" : !w_sgate ? "ffn_gate_shexp.weight"                          : !w_sup ? "ffn_up_shexp.weight" : !w_sdown ? "ffn_down_shexp.weight" : nullptr;    if (missing) { err = v.name(missing) + " is missing"; return false; }

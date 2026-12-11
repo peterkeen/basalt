@@ -35,6 +35,37 @@ int model(Context& context) {
                 select_shape(g);
                 g.native_dense = o.native_dense;
                 g.hc_bf16 = o.hc_bf16;
+                if (o.expert_used > 0 || o.expert_norm_k >= 0) {
+                    if (g.dense()) {
+                        basalt::log::error("basalt generate", "%s: --expert-used / --expert-norm-k require a MoE model", o.model.c_str());
+                        return 2;
+                    }
+                    const int64_t base_k = g.n_expert_used;
+                    if (o.expert_used > 0) {
+                        if (o.expert_used > g.n_expert) {
+                            basalt::log::error("basalt generate", "%s: --expert-used %d exceeds layer expert_count %lld",
+                                               o.model.c_str(), o.expert_used, (long long) g.n_expert);
+                            return 2;
+                        }
+                        g.n_expert_used = o.expert_used;
+                    }
+                    const int64_t norm_k = o.expert_norm_k >= 0 ? (int64_t) o.expert_norm_k
+                                         : (g.n_expert_used != base_k ? base_k : 0);
+                    if (norm_k > g.n_expert) {
+                        basalt::log::error("basalt generate", "%s: --expert-norm-k %lld exceeds layer expert_count %lld",
+                                           o.model.c_str(), (long long) norm_k, (long long) g.n_expert);
+                        return 2;
+                    }
+                    g.n_expert_norm = (norm_k > 0 && norm_k != g.n_expert_used) ? norm_k : 0;
+                    if (g.n_expert_norm > 0 && g.norm_topk) {
+                        basalt::log::info("basalt generate", "expert routing override: k=%lld -> %lld (Eq. 4 norm denominator: top-%lld)",
+                                          (long long) base_k, (long long) g.n_expert_used, (long long) g.n_expert_norm);
+                    } else if (g.n_expert_used != base_k) {
+                        basalt::log::info("basalt generate", "expert routing override: k=%lld -> %lld (standard %s)",
+                                          (long long) base_k, (long long) g.n_expert_used,
+                                          g.norm_topk ? "top-k renorm" : "unnormalised softmax");
+                    }
+                }
                 K = g.n_expert_used;
                 keys = basalt::model::rope_keys(model_gguf, "qwen4exp");
             } catch (const std::exception& e) {

@@ -665,7 +665,7 @@ __global__ void r_narrow_kernel(uint16_t* R, int64_t a, int64_t b) {
 // ---------------------------------------------------------------- MoE
 template <int REG, int KT, bool NORM>
 __global__ void route_kernel(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ wout,
-                             int64_t T) {
+                             int64_t T, int norm_k) {
     const int64_t t = (int64_t) blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     if (t >= T) return;
     const int lane = threadIdx.x & 31;
@@ -683,8 +683,10 @@ __global__ void route_kernel(const float* __restrict__ logits, int32_t* __restri
     const float rcp = 1.0f / warp_sum(sum);
 #pragma unroll
     for (int i = 0; i < REG; ++i) { v[i] *= rcp; if (isnan(v[i])) v[i] = -FLT_MAX; }
+    const int nk = (norm_k > 0) ? norm_k : KT;
+    const int passes = nk > KT ? nk : KT;
     float selected = 0.0f, selected_sum = 0.0f;
-    for (int rank = 0; rank < KT; ++rank) {
+    for (int rank = 0; rank < passes; ++rank) {
         float best = v[0];
         int ex = lane;
 #pragma unroll
@@ -695,9 +697,9 @@ __global__ void route_kernel(const float* __restrict__ logits, int32_t* __restri
             const int oi = __shfl_xor_sync(0xffffffffu, ex, m);
             if (ob > best || (ob == best && oi < ex)) { best = ob; ex = oi; }
         }
-        if ((ex & 31) == lane) { v[ex / 32] = -INFINITY; selected_sum += best; }
-        if (lane == 0) ids[t * KT + rank] = ex;
-        if (rank == lane) selected = best;
+        if ((ex & 31) == lane) { v[ex / 32] = -INFINITY; if (rank < nk) selected_sum += best; }
+        if (lane == 0 && rank < KT) ids[t * KT + rank] = ex;
+        if (rank < KT && rank == lane) selected = best;
     }
     selected_sum = fmaxf(warp_sum(selected_sum), 6.103515625e-5f);
     if (lane < KT) wout[t * KT + lane] = NORM ? selected / selected_sum : selected;
@@ -810,6 +812,17 @@ __global__ void moe_combine16_kernel(const uint16_t* __restrict__ Dm, const int3
 #pragma unroll
     for (int k = 0; k < KT; ++k)
         s = fmaf(w[t * KT + k], __uint_as_float((uint32_t) Dm[(int64_t) slot[t * KT + k] * N + d] << 16), s);
+    bo[i] = bf(s + bfv(shared[i]) * sigm(sg[t]));
+}
+__global__ void moe_combine16_dyn_kernel(const uint16_t* __restrict__ Dm, const int32_t* __restrict__ slot,
+                                         const float* __restrict__ w, const uint16_t* __restrict__ shared,
+                                         const float* __restrict__ sg, uint16_t* __restrict__ bo, int64_t T, int k) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= T * N) return;
+    const int64_t t = i / N, d = i % N;
+    float s = 0.0f;
+    for (int j = 0; j < k; ++j)
+        s = fmaf(w[t * k + j], __uint_as_float((uint32_t) Dm[(int64_t) slot[t * k + j] * N + d] << 16), s);
     bo[i] = bf(s + bfv(shared[i]) * sigm(sg[t]));
 }
 
@@ -1126,20 +1139,21 @@ void r_narrow(uint16_t* R, int64_t n, void* stream) {
     check("r_narrow");
 }
 template <int KT>
-static bool route_k(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, void* stream, bool norm) {
+static bool route_k(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, void* stream, bool norm, int norm_k) {
     const unsigned blocks = (unsigned) ((T + 7) / 8);
-    if (n_expert == 512 && norm) route_kernel<16, KT, true><<<blocks, 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T);
-    else if (n_expert == 512) route_kernel<16, KT, false><<<blocks, 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T);
-    else if (n_expert == 256 && norm) route_kernel<8, KT, true><<<blocks, 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T);
-    else if (n_expert == 256) route_kernel<8, KT, false><<<blocks, 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T);
+    if (n_expert == 512 && norm) route_kernel<16, KT, true><<<blocks, 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T, norm_k);
+    else if (n_expert == 512) route_kernel<16, KT, false><<<blocks, 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T, norm_k);
+    else if (n_expert == 256 && norm) route_kernel<8, KT, true><<<blocks, 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T, norm_k);
+    else if (n_expert == 256) route_kernel<8, KT, false><<<blocks, 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T, norm_k);
     else return false;
     return true;
 }
-void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, int64_t k, void* stream, bool norm) {
-    // the warp kernels for 512 or 256 experts and 10 or 8 picks; any other count takes the generic top-k kernel
-    const bool warp = k == 10 ? route_k<10>(logits, ids, weights, T, n_expert, stream, norm)
-                    : k == 8 ? route_k<8>(logits, ids, weights, T, n_expert, stream, norm) : false;
-    if (!warp) basalt::kernels::router_top10(logits, (int) T, (int) n_expert, (int) k, ids, weights, stream, norm);
+void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, int64_t k, void* stream, bool norm, int norm_k) {
+    // the warp kernels for 512 or 256 experts and 8, 10 or 16 picks; any other count takes the generic top-k kernel
+    const bool warp = k == 10 ? route_k<10>(logits, ids, weights, T, n_expert, stream, norm, norm_k)
+                    : k == 8 ? route_k<8>(logits, ids, weights, T, n_expert, stream, norm, norm_k)
+                    : k == 16 ? route_k<16>(logits, ids, weights, T, n_expert, stream, norm, norm_k) : false;
+    if (!warp) basalt::kernels::router_top10(logits, (int) T, (int) n_expert, (int) k, ids, weights, stream, norm, norm_k);
     check("route");
 }
 __global__ void route_count_kernel(const int32_t* __restrict__ ids, int64_t n, uint32_t* __restrict__ hist, int n_expert) {
@@ -1207,6 +1221,7 @@ void moe_combine(const float* Dm, const int32_t* slot, const float* w, const uin
     switch (k) {
         case 10: moe_combine_kernel<10><<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T); break;
         case 8: moe_combine_kernel<8><<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T); break;
+        case 16: moe_combine_kernel<16><<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T); break;
         default: moe_combine_dyn_kernel<<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T, (int) k);
     }
     check("moe_combine");
@@ -1216,7 +1231,8 @@ void moe_combine16(const uint16_t* Dm, const int32_t* slot, const float* w, cons
     switch (k) {
         case 10: moe_combine16_kernel<10><<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T); break;
         case 8: moe_combine16_kernel<8><<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T); break;
-        default: basalt::log::error("basalt", "moe_combine16: %lld picks", (long long) k); std::exit(1);
+        case 16: moe_combine16_kernel<16><<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T); break;
+        default: moe_combine16_dyn_kernel<<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T, (int) k);
     }
     check("moe_combine16");
 }

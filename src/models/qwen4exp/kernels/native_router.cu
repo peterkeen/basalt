@@ -46,7 +46,7 @@ __device__ __forceinline__ float warp_max(float value) {
 // one token's selection by one warp (`lane` its lane)
 template <int REG, int KT, bool NORM>
 __device__ __forceinline__ int route_row(const float* __restrict__ logits, int32_t* __restrict__ ids,
-                                         float* __restrict__ weights, int lane) {
+                                         float* __restrict__ weights, int lane, int norm_k) {
     float values[REG];
 #pragma unroll
     for (int i = 0; i < REG; ++i) values[i] = logits[lane + i * 32];
@@ -67,9 +67,11 @@ __device__ __forceinline__ int route_row(const float* __restrict__ logits, int32
         values[i] *= reciprocal;
         if (__isnanf(values[i])) values[i] = -FLT_MAX;
     }
+    const int nk = (norm_k > 0) ? norm_k : KT;
+    const int passes = nk > KT ? nk : KT;
     float selected = 0.0f, selected_sum = 0.0f;
     int mine = 0;   // lane < KT: the expert of rank `lane`
-    for (int rank = 0; rank < KT; ++rank) {
+    for (int rank = 0; rank < passes; ++rank) {
         float best = values[0];
         int expert = lane;
 #pragma unroll
@@ -84,12 +86,12 @@ __device__ __forceinline__ int route_row(const float* __restrict__ logits, int32
         }
         if ((expert & 31) == lane) {
             values[expert / 32] = -INFINITY;
-            ids[rank] = expert;
+            if (rank < KT) ids[rank] = expert;
             // Deliberately accumulate by WINNING EXPERT lane, not output rank.
             // Multiple selected experts in one lane add in selection order.
-            selected_sum += best;
+            if (rank < nk) selected_sum += best;
         }
-        if (rank == lane) { selected = best; mine = expert; }
+        if (rank < KT && rank == lane) { selected = best; mine = expert; }
     }
     selected_sum = max(warp_sum(selected_sum), 6.103515625e-5f);
     const float inverse_selected_sum = 1.0f / selected_sum;
@@ -99,24 +101,24 @@ __device__ __forceinline__ int route_row(const float* __restrict__ logits, int32
 template <int REG, int KT, bool NORM>
 __launch_bounds__(256, 1)
 __global__ void route(const float* __restrict__ logits, int32_t* __restrict__ ids,
-                      float* __restrict__ weights) {
+                      float* __restrict__ weights, int norm_k) {
     pdl_wait();
     // Preserve the pinned 32x8 block geometry; only row zero is active here.
     // blockIdx.x = the token (a multi-token launch; 0 for the single one)
     if (threadIdx.y != 0) return;
     route_row<REG, KT, NORM>(logits + (size_t) blockIdx.x * (REG * 32), ids + (size_t) blockIdx.x * KT,
-                             weights + (size_t) blockIdx.x * KT, threadIdx.x);
+                             weights + (size_t) blockIdx.x * KT, threadIdx.x, norm_k);
 }
 // The window's rows routed by the warps of one block (warp w takes rows w, w + 32, ...), then the block plans them
 // (resident_plan's kernel, the same plan): one launch where there were two
 template <int REG, int KT, bool NORM>
 __launch_bounds__(kResidentPlanMax, 1)
 __global__ void route_plan(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights,
-                           int n_tok, ResidentPlanArgs p) {
+                           int n_tok, ResidentPlanArgs p, int norm_k) {
     pdl_wait();
     for (int t = (int) threadIdx.y; t < n_tok; t += (int) blockDim.y)
         route_row<REG, KT, NORM>(logits + (size_t) t * (REG * 32), ids + (size_t) t * KT, weights + (size_t) t * KT,
-                                 threadIdx.x);
+                                 threadIdx.x, norm_k);
     __syncthreads();   // the ids the block wrote, read back by other threads of the block
     resident_plan_block((int) (threadIdx.y * blockDim.x + threadIdx.x), ids, n_tok * KT, KT, p.res, p.n_expert,
                         p.cache_base, p.slot_off, p.blob, p.plan, p.capx, nullptr, 0, p.plan_err);
@@ -127,13 +129,13 @@ __global__ void route_plan(const float* __restrict__ logits, int32_t* __restrict
 template <int REG, int KT, bool NORM>
 __launch_bounds__(32, 1)
 __global__ void route_plan1(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights,
-                            ResidentPlanArgs p) {
+                            ResidentPlanArgs p, int norm_k) {
     pdl_wait();
     // the dependent launch is released here, not at this kernel's exit: the expert gate/up's blocks are resident and wait
     // for this plan in their own pdl_wait (which also waits for this grid's memory), instead of launching a few us late
     pdl_launch_dependents();
     const int lane = (int) threadIdx.x;
-    const int expert = route_row<REG, KT, NORM>(logits, ids, weights, lane);
+    const int expert = route_row<REG, KT, NORM>(logits, ids, weights, lane, norm_k);
     const int32_t slot = lane < KT && expert >= 0 && expert < p.n_expert ? p.res[expert] : -1;
     if (__ballot_sync(0xffffffffu, lane < KT && slot < 0) != 0u) {   // an expert not in VRAM: the empty plan, and the host is told
         if (lane == 0) {
@@ -170,11 +172,11 @@ __global__ void route_plan1(const float* __restrict__ logits, int32_t* __restric
 template <int REG, int KT, bool NORM>
 __launch_bounds__(128, 1)
 __global__ void route_plan_few(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights,
-                               int n_tok, ResidentPlanArgs p) {
+                               int n_tok, ResidentPlanArgs p, int norm_k) {
     pdl_wait();
     pdl_launch_dependents();   // as route_plan1: the experts' blocks wait for this grid in their own pdl_wait
     const int lane = (int) threadIdx.x, w = (int) threadIdx.y;
-    route_row<REG, KT, NORM>(logits + (size_t) w * (REG * 32), ids + (size_t) w * KT, weights + (size_t) w * KT, lane);
+    route_row<REG, KT, NORM>(logits + (size_t) w * (REG * 32), ids + (size_t) w * KT, weights + (size_t) w * KT, lane, norm_k);
     __syncthreads();   // the ids the warps wrote, read back by warp 0
     if (w != 0) return;
     const int n = n_tok * KT;
@@ -329,18 +331,22 @@ bool overlap(const void* a, size_t an, const void* b, size_t bn) {
     return ap < bp + bn && bp < ap + an;
 }
 // the kernel for (experts, picks, normalised); null when it is not built
-using RouteFn = void (*)(const float*, int32_t*, float*);
+using RouteFn = void (*)(const float*, int32_t*, float*, int);
 RouteFn route_fn(int n_expert, int k, bool norm) {
     if (n_expert == 512 && k == 10) return norm ? route<16, 10, true> : route<16, 10, false>;
     if (n_expert == 256 && k == 8) return norm ? route<8, 8, true> : route<8, 8, false>;
+    if (n_expert == 256 && k == 16) return norm ? route<8, 16, true> : route<8, 16, false>;
+    if (n_expert == 512 && k == 16) return norm ? route<16, 16, true> : route<16, 16, false>;
     if (n_expert == 512 && k == 8) return norm ? route<16, 8, true> : route<16, 8, false>;
     if (n_expert == 256 && k == 10) return norm ? route<8, 10, true> : route<8, 10, false>;
     return nullptr;
 }
-using RoutePlanFn = void (*)(const float*, int32_t*, float*, int, ResidentPlanArgs);
+using RoutePlanFn = void (*)(const float*, int32_t*, float*, int, ResidentPlanArgs, int);
 RoutePlanFn route_plan_fn(int n_expert, int k, bool norm) {
     if (n_expert == 512 && k == 10) return norm ? route_plan<16, 10, true> : route_plan<16, 10, false>;
     if (n_expert == 256 && k == 8) return norm ? route_plan<8, 8, true> : route_plan<8, 8, false>;
+    if (n_expert == 256 && k == 16) return norm ? route_plan<8, 16, true> : route_plan<8, 16, false>;
+    if (n_expert == 512 && k == 16) return norm ? route_plan<16, 16, true> : route_plan<16, 16, false>;
     if (n_expert == 512 && k == 8) return norm ? route_plan<16, 8, true> : route_plan<16, 8, false>;
     if (n_expert == 256 && k == 10) return norm ? route_plan<8, 10, true> : route_plan<8, 10, false>;
     return nullptr;
@@ -348,21 +354,25 @@ RoutePlanFn route_plan_fn(int n_expert, int k, bool norm) {
 RoutePlanFn route_plan_few_fn(int n_expert, int k, bool norm) {
     if (n_expert == 512 && k == 10) return norm ? route_plan_few<16, 10, true> : route_plan_few<16, 10, false>;
     if (n_expert == 256 && k == 8) return norm ? route_plan_few<8, 8, true> : route_plan_few<8, 8, false>;
+    if (n_expert == 256 && k == 16) return norm ? route_plan_few<8, 16, true> : route_plan_few<8, 16, false>;
+    if (n_expert == 512 && k == 16) return norm ? route_plan_few<16, 16, true> : route_plan_few<16, 16, false>;
     if (n_expert == 512 && k == 8) return norm ? route_plan_few<16, 8, true> : route_plan_few<16, 8, false>;
     if (n_expert == 256 && k == 10) return norm ? route_plan_few<8, 10, true> : route_plan_few<8, 10, false>;
     return nullptr;
 }
-using RoutePlan1Fn = void (*)(const float*, int32_t*, float*, ResidentPlanArgs);
+using RoutePlan1Fn = void (*)(const float*, int32_t*, float*, ResidentPlanArgs, int);
 RoutePlan1Fn route_plan1_fn(int n_expert, int k, bool norm) {
     if (n_expert == 512 && k == 10) return norm ? route_plan1<16, 10, true> : route_plan1<16, 10, false>;
     if (n_expert == 256 && k == 8) return norm ? route_plan1<8, 8, true> : route_plan1<8, 8, false>;
+    if (n_expert == 256 && k == 16) return norm ? route_plan1<8, 16, true> : route_plan1<8, 16, false>;
+    if (n_expert == 512 && k == 16) return norm ? route_plan1<16, 16, true> : route_plan1<16, 16, false>;
     if (n_expert == 512 && k == 8) return norm ? route_plan1<16, 8, true> : route_plan1<16, 8, false>;
     if (n_expert == 256 && k == 10) return norm ? route_plan1<8, 10, true> : route_plan1<8, 10, false>;
     return nullptr;
 }
 }
 bool native_router_supported(int64_t n_expert, int64_t k) { return route_fn((int) n_expert, (int) k, true) != nullptr; }
-void native_router(const float* logits, int32_t* ids, float* weights, int n_expert, int k, void* stream) {
+void native_router(const float* logits, int32_t* ids, float* weights, int n_expert, int k, void* stream, int norm_k) {
     const size_t lb = (size_t) n_expert * 4, kb = (size_t) k * 4;
     const RouteFn fn = route_fn(n_expert, k, true);
     if (fn == nullptr) throw std::invalid_argument("native router: not built for these experts and picks");
@@ -370,22 +380,22 @@ void native_router(const float* logits, int32_t* ids, float* weights, int n_expe
         || overlap(logits, lb, ids, kb) || overlap(logits, lb, weights, kb)
         || overlap(ids, kb, weights, kb))
         throw std::invalid_argument("native router requires a stream, aligned spans, and disjoint outputs");
-    fn<<<1, dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights);
+    fn<<<1, dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights, norm_k);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
-void native_router_multi(const float* logits, int32_t* ids, float* weights, int n_tok, int n_expert, int k, void* stream, bool norm) {
+void native_router_multi(const float* logits, int32_t* ids, float* weights, int n_tok, int n_expert, int k, void* stream, bool norm, int norm_k) {
     const RouteFn fn = route_fn(n_expert, k, norm);
     if (fn == nullptr) throw std::invalid_argument("native router (multi): not built for these experts and picks");
     if (!stream || n_tok < 1 || !valid(logits, (size_t) n_tok * n_expert * 4) || !valid(ids, (size_t) n_tok * k * 4) ||
         !valid(weights, (size_t) n_tok * k * 4))
         throw std::invalid_argument("native router (multi) requires a stream and aligned [n,experts]/[n,k] buffers");
-    launch_pdl(fn, dim3((unsigned) n_tok), dim3(32, 8), 0, static_cast<cudaStream_t>(stream), logits, ids, weights);
+    launch_pdl(fn, dim3((unsigned) n_tok), dim3(32, 8), 0, static_cast<cudaStream_t>(stream), logits, ids, weights, norm_k);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
 void native_router_plan(const float* logits, int32_t* ids, float* weights, int n_tok, int n_expert, int k, bool norm,
-                        const ResidentPlanArgs& plan, void* stream) {
+                        const ResidentPlanArgs& plan, void* stream, int norm_k) {
     const RoutePlanFn fn = route_plan_fn(n_expert, k, norm);
     if (fn == nullptr) throw std::invalid_argument("native router (plan): not built for these experts and picks");
     if (!stream || n_tok < 1 || n_tok * k > kResidentPlanMax || !valid(logits, (size_t) n_tok * n_expert * 4) ||
@@ -394,13 +404,13 @@ void native_router_plan(const float* logits, int32_t* ids, float* weights, int n
         throw std::invalid_argument("native router (plan) requires a stream, aligned buffers, a plan and at most 1024 entries");
     if (n_tok == 1) {   // one warp, no block barrier: the same plan
         launch_pdl(route_plan1_fn(n_expert, k, norm), dim3(1), dim3(32), 0, static_cast<cudaStream_t>(stream), logits, ids,
-                   weights, plan);
+                   weights, plan, norm_k);
     } else if (n_tok * k <= 32) {   // every entry in one warp: one block barrier, the same plan
         launch_pdl(route_plan_few_fn(n_expert, k, norm), dim3(1), dim3(32, (unsigned) n_tok), 0,
-                   static_cast<cudaStream_t>(stream), logits, ids, weights, n_tok, plan);
+                   static_cast<cudaStream_t>(stream), logits, ids, weights, n_tok, plan, norm_k);
     } else {
         launch_pdl(fn, dim3(1), dim3(32, kResidentPlanMax / 32), 0, static_cast<cudaStream_t>(stream), logits, ids, weights,
-                   n_tok, plan);
+                   n_tok, plan, norm_k);
     }
     static_assert(kRoutePlanMax == kResidentPlanMax, "the router's plan is resident_plan's block");
     const auto error = cudaGetLastError();

@@ -343,7 +343,7 @@ uint64_t prompt_session_layout(const ModelGeometry& g, int64_t max_cells, int64_
 
 uint64_t prompt_session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t layer_lo, int64_t layer_hi) {
     SessionState s;
-    const uint64_t n = prompt_session_layout(g, max_cells, 10, reinterpret_cast<uint8_t*>(uint64_t{1} << 20), s,
+    const uint64_t n = prompt_session_layout(g, max_cells, std::max<int64_t>(10, g.n_expert_used), reinterpret_cast<uint8_t*>(uint64_t{1} << 20), s,
                                              layer_lo, layer_hi);
     delete[] s.qsa_states;
     return align_up(n, SESSION_STATE_ALIGN) + 4096;

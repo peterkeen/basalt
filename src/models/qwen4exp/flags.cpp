@@ -24,6 +24,22 @@ constexpr float kRoutePriorBare = 0.5f;  // --route-prior alone: on the log prob
 bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& code) {
     if (model::parse_rope_flag(a, args, o.rope)) {}
     else if (model::parse_route_flag(a, args, o.route, code)) {}
+    else if (a == "--expert-used") {
+        o.expert_used = std::atoi(args.next("--expert-used"));
+        if (o.expert_used < 1 || o.expert_used > 16) {
+            basalt::log::error("basalt", "--expert-used: K must be 1..16");
+            code = 2;
+            return true;
+        }
+    }
+    else if (a == "--expert-norm-k") {
+        o.expert_norm_k = std::atoi(args.next("--expert-norm-k"));
+        if (o.expert_norm_k < 0 || o.expert_norm_k > 16) {
+            basalt::log::error("basalt", "--expert-norm-k: N must be 0..16 (0 = standard top-K renorm)");
+            code = 2;
+            return true;
+        }
+    }
     else if (a == "--prompt-cache-every") o.prompt_cache_every = std::max(0LL, std::atoll(args.next("--prompt-cache-every")));
     else if (a == "--dump-residual") o.dump_residual = args.next("--dump-residual");
     else if (a == "--dump-mixed") o.dump_mixed = args.next("--dump-mixed");
@@ -170,7 +186,16 @@ std::optional<int> finish_flags(Options& o) {
         std::snprintf(effect, sizeof effect, "--relaxed-drafting %g accepts draft tokens the model would not pick", (double) o.relaxed_drafting);
         o.lossy.push_back({"--relaxed-drafting", effect});
     }
-    return model::finish_route_flags(o, kTopK, kRoutePriorBare, "basalt");
+    if (o.expert_used > 0) {
+        if (o.expert_norm_k == 0)
+            std::snprintf(effect, sizeof effect, "--expert-used %d overrides active experts per token (standard top-k renorm)", o.expert_used);
+        else if (o.expert_norm_k > 0)
+            std::snprintf(effect, sizeof effect, "--expert-used %d overrides active experts per token (Eq. 4 norm top-%d)", o.expert_used, o.expert_norm_k);
+        else
+            std::snprintf(effect, sizeof effect, "--expert-used %d overrides active experts per token (Eq. 4 norm)", o.expert_used);
+        o.lossy.push_back({"--expert-used", effect});
+    }
+    return model::finish_route_flags(o, o.expert_used > 0 ? o.expert_used : kTopK, kRoutePriorBare, "basalt");
 }
 
 }  // namespace basalt::models::qwen4exp

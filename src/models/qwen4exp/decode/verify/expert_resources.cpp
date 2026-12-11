@@ -81,7 +81,8 @@ bool Verifier::dm_init(std::string& err) {
     const char* why = nullptr;
     // the peer card's kernel holds kVerifyDmMaxT rows; CUDA0's own planners kDmCap entries
     const bool peers = peer_ != nullptr || !xpeers_.empty();
-    const int rows = peers ? (int) kVerifyDmMaxT : std::min((int) kVerifyDmMaxRows, (int) (kDmCap / std::max<int64_t>(1, ss_->k)));
+    const int cap_rows = (int) (kDmCap / std::max<int64_t>(1, ss_->k));
+    const int rows = peers ? std::min((int) kVerifyDmMaxT, cap_rows) : std::min((int) kVerifyDmMaxRows, cap_rows);
     if (!lay.native) why = "the experts are not a native pack";
     else if (all_resident_) why = "every expert is resident";
     else if (hits_.h_res == nullptr) why = "no host residency table";

@@ -137,6 +137,11 @@ struct Options : CommonOptions {
     int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
     /// --serve: also keep a checkpoint every N freshly read prompt tokens (0 = only at the last turn boundary)
     int64_t prompt_cache_every = 16384;
+    /// --expert-used K: override the model's routed experts per token (1..16; 0 = model metadata default).
+    int expert_used = 0;
+    /// --expert-norm-k N: Eq. 4 norm denominator rank count (-1 = auto: model's trained expert_used_count when
+    /// --expert-used overrides it; 0 = disable Eq. 4 and use standard top-K renorm; >0 = explicit top-N denominator).
+    int expert_norm_k = -1;
 };
 
 /// The verifier's window rows (Options::window_rows once decided).
